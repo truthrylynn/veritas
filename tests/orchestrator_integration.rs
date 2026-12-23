@@ -826,3 +826,409 @@ async fn http_llm_and_jsonrpc_end_to_end_with_retries_and_templates() {
     assert_eq!(st.tasks["llm"].attempts.len(), 2);
     assert_eq!(st.tasks["rpc"].output_preview.as_deref(), Some("got:rpc"));
 }
+
+#[tokio::test]
+async fn test_backoff_releases_permit_and_prevents_hol_blocking() {
+    let mock = Arc::new(MockAgent::new());
+    let h = harness(Some(mock.clone()));
+    let wf = workflow(json!({
+        "name": "backoff-permit-hol",
+        "defaults": {"concurrency": 1},
+        "agents": {
+            "flaky": {
+                "type": "mock",
+                "output": "recovered",
+                "fail_times": 1,
+                "delay_ms": 0
+            },
+            "bg": {
+                "type": "mock",
+                "output": "bg-ok",
+                "delay_ms": 80
+            }
+        },
+        "tasks": [
+            {
+                "id": "flaky",
+                "agent": "flaky",
+                "retry": {
+                    "max_attempts": 2,
+                    "backoff_ms": 300,
+                    "max_backoff_ms": 300,
+                    "backoff_multiplier": 1.0
+                }
+            },
+            {"id": "b1", "agent": "bg"},
+            {"id": "b2", "agent": "bg"},
+            {"id": "b3", "agent": "bg"}
+        ]
+    }));
+
+    let clock = std::time::Instant::now();
+    let st = h
+        .orch
+        .run(&wf, opts(&h), CancelToken::new(), None)
+        .await
+        .unwrap();
+    let elapsed_ms = clock.elapsed().as_millis();
+    eprintln!(
+        "[perf] scenario=A(concurrency=1) elapsed_ms={elapsed_ms} max_concurrent={}",
+        mock.max_concurrent_observed()
+    );
+
+    assert_eq!(st.status, RunStatus::Succeeded);
+    assert_eq!(mock.max_concurrent_observed(), 1);
+    assert!(
+        elapsed_ms < 450,
+        "expected backoff to release permit and finish in < 450ms, took {elapsed_ms}ms"
+    );
+
+    let evs = events_of(&h, &st);
+    let pos = |pred: &dyn Fn(&RunEvent) -> bool| evs.iter().position(pred).unwrap();
+    let flaky_fail_1 = pos(&|e| {
+        matches!(
+            e,
+            RunEvent::TaskAttemptFailed {
+                task_id,
+                attempt: 1,
+                will_retry: true,
+                ..
+            } if task_id == "flaky"
+        )
+    });
+    let flaky_start_2 = pos(&|e| {
+        matches!(
+            e,
+            RunEvent::TaskAttemptStarted {
+                task_id,
+                attempt: 2,
+                ..
+            } if task_id == "flaky"
+        )
+    });
+    for bg_id in ["b1", "b2", "b3"] {
+        let bg_done = pos(&|e| matches!(e, RunEvent::TaskSucceeded { task_id, .. } if task_id == bg_id));
+        assert!(
+            bg_done > flaky_fail_1 && bg_done < flaky_start_2,
+            "expected {bg_id} to complete during flaky backoff (flaky_fail_1={flaky_fail_1}, bg_done={bg_done}, flaky_start_2={flaky_start_2})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_backoff_reacquire_waits_for_permit_and_respects_concurrency() {
+    let mock = Arc::new(MockAgent::new());
+    let h = harness(Some(mock.clone()));
+    let wf = workflow(json!({
+        "name": "backoff-reacquire-contention",
+        "defaults": {"concurrency": 1},
+        "agents": {
+            "flaky": {
+                "type": "mock",
+                "output": "ok",
+                "fail_times": 1,
+                "delay_ms": 0
+            },
+            "long_job": {
+                "type": "mock",
+                "output": "long-ok",
+                "delay_ms": 250
+            }
+        },
+        "tasks": [
+            {
+                "id": "flaky",
+                "agent": "flaky",
+                "retry": {
+                    "max_attempts": 2,
+                    "backoff_ms": 50,
+                    "max_backoff_ms": 50,
+                    "backoff_multiplier": 1.0
+                }
+            },
+            {"id": "long_job", "agent": "long_job"}
+        ]
+    }));
+
+    let st = h
+        .orch
+        .run(&wf, opts(&h), CancelToken::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(st.status, RunStatus::Succeeded);
+    assert_eq!(mock.max_concurrent_observed(), 1);
+
+    let evs = events_of(&h, &st);
+    let pos = |pred: &dyn Fn(&RunEvent) -> bool| evs.iter().position(pred).unwrap();
+    let long_done =
+        pos(&|e| matches!(e, RunEvent::TaskSucceeded { task_id, .. } if task_id == "long_job"));
+    let flaky_start_2 = pos(&|e| {
+        matches!(
+            e,
+            RunEvent::TaskAttemptStarted {
+                task_id,
+                attempt: 2,
+                ..
+            } if task_id == "flaky"
+        )
+    });
+    assert!(
+        flaky_start_2 > long_done,
+        "flaky attempt 2 ({flaky_start_2}) must wait until long_job finishes ({long_done})"
+    );
+}
+
+#[tokio::test]
+async fn test_backoff_zero_ms_reacquires_permit() {
+    let mock = Arc::new(MockAgent::new());
+    let h = harness(Some(mock.clone()));
+    let wf = workflow(json!({
+        "name": "backoff-zero",
+        "defaults": {"concurrency": 1},
+        "agents": {
+            "flaky": {
+                "type": "mock",
+                "output": "ok",
+                "fail_times": 1,
+                "delay_ms": 0
+            }
+        },
+        "tasks": [
+            {
+                "id": "flaky",
+                "agent": "flaky",
+                "retry": {
+                    "max_attempts": 2,
+                    "backoff_ms": 0,
+                    "max_backoff_ms": 0,
+                    "backoff_multiplier": 1.0
+                }
+            }
+        ]
+    }));
+
+    let st = h
+        .orch
+        .run(&wf, opts(&h), CancelToken::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(st.status, RunStatus::Succeeded);
+    assert_eq!(st.tasks["flaky"].attempts.len(), 2);
+}
+
+#[tokio::test]
+async fn test_cancel_during_retry_backoff_and_reacquire() {
+    // B3: cancel while sleeping in retry backoff
+    let h = harness(None);
+    let wf_sleep = workflow(json!({
+        "name": "cancel-backoff",
+        "defaults": {"concurrency": 1},
+        "agents": {
+            "flaky": {"type": "mock", "output": "ok", "fail_times": 1, "delay_ms": 0}
+        },
+        "tasks": [{
+            "id": "flaky",
+            "agent": "flaky",
+            "retry": {"max_attempts": 2, "backoff_ms": 10000, "max_backoff_ms": 10000}
+        }]
+    }));
+    let cancel1 = CancelToken::new();
+    let c1 = cancel1.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        c1.cancel();
+    });
+    let t0 = std::time::Instant::now();
+    let st1 = h.orch.run(&wf_sleep, opts(&h), cancel1, None).await.unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(2));
+    assert_eq!(st1.status, RunStatus::Cancelled);
+    assert_eq!(st1.tasks["flaky"].status, TaskStatus::Cancelled);
+
+    // B4: cancel while waiting to reacquire permit held by long_job
+    let h2 = harness(None);
+    let wf_reacquire = workflow(json!({
+        "name": "cancel-reacquire",
+        "defaults": {"concurrency": 1},
+        "agents": {
+            "flaky": {"type": "mock", "output": "ok", "fail_times": 1, "delay_ms": 0},
+            "long_job": {"type": "mock", "output": "ok", "delay_ms": 10000}
+        },
+        "tasks": [
+            {
+                "id": "flaky",
+                "agent": "flaky",
+                "retry": {"max_attempts": 2, "backoff_ms": 20, "max_backoff_ms": 20}
+            },
+            {"id": "long_job", "agent": "long_job"}
+        ]
+    }));
+    let cancel2 = CancelToken::new();
+    let c2 = cancel2.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        c2.cancel();
+    });
+    let t1 = std::time::Instant::now();
+    let st2 = h2
+        .orch
+        .run(&wf_reacquire, opts(&h2), cancel2, None)
+        .await
+        .unwrap();
+    assert!(t1.elapsed() < Duration::from_secs(2));
+    assert_eq!(st2.status, RunStatus::Cancelled);
+    assert_eq!(st2.tasks["flaky"].status, TaskStatus::Cancelled);
+    assert_eq!(st2.tasks["long_job"].status, TaskStatus::Cancelled);
+}
+
+#[tokio::test]
+async fn test_resume_preserves_and_merges_cli_vars() {
+    let mock = Arc::new(MockAgent::new());
+    let h = harness(Some(mock.clone()));
+    let wf = workflow(json!({
+        "name": "resume-vars",
+        "vars": {"a": "wf", "b": "wf"},
+        "agents": {
+            "m": {"type": "mock", "output": "ok"},
+            "flaky_once": {"type": "mock", "output": "ok", "fail_times": 1}
+        },
+        "tasks": [
+            {"id": "step1", "agent": "m", "prompt": "{{vars.env_name}}:{{vars.a}}:{{vars.b}}"},
+            {
+                "id": "step2",
+                "agent": "flaky_once",
+                "depends_on": ["step1"],
+                "prompt": "{{vars.env_name}}:{{vars.a}}:{{vars.b}}:{{vars.c}}"
+            }
+        ]
+    }));
+
+    // E5: missing required var fails validate_and_plan with exit_code 2
+    let mut missing_opts = opts(&h);
+    missing_opts.vars.insert("env_name".into(), "prod".into());
+    let mut wf_missing = wf.clone();
+    wf_missing.tasks.push(
+        serde_json::from_value(json!({"id": "step3", "agent": "m", "prompt": "{{vars.missing}}"}))
+            .unwrap(),
+    );
+    let err = h
+        .orch
+        .run(&wf_missing, missing_opts, CancelToken::new(), None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+
+    // N4 + N5: Run 1 with env_name=prod, b=run, c=run -> step1 succeeds, step2 fails
+    let mut run_opts = opts(&h);
+    run_opts.vars.insert("env_name".into(), "prod".into());
+    run_opts.vars.insert("b".into(), "run".into());
+    run_opts.vars.insert("c".into(), "run".into());
+    let st1 = h
+        .orch
+        .run(&wf, run_opts, CancelToken::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(st1.status, RunStatus::Failed);
+    assert_eq!(st1.tasks["step1"].status, TaskStatus::Succeeded);
+    assert_eq!(st1.tasks["step2"].status, TaskStatus::Failed);
+
+    // Resume without env_name or b, overriding c=resume and adding d=resume
+    let mut res_opts = veritas::ResumeOptions {
+        base_working_dir: Some(h._tmp.path().to_path_buf()),
+        ..Default::default()
+    };
+    res_opts.vars.insert("c".into(), "resume".into());
+    res_opts.vars.insert("d".into(), "resume".into());
+    let st2 = h
+        .orch
+        .resume(&st1.run_id, res_opts, CancelToken::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(st2.status, RunStatus::Succeeded);
+
+    let reqs = mock.recorded_requests();
+    let step2_req = reqs
+        .iter()
+        .rev()
+        .find(|r| r.task_id == "step2")
+        .expect("step2 request");
+    assert_eq!(step2_req.prompt.as_deref(), Some("prod:wf:run:resume"));
+}
+
+#[tokio::test]
+async fn test_resume_accumulates_duration_ms() {
+    let h = harness(None);
+    let wf = workflow(json!({
+        "name": "resume-duration",
+        "agents": {
+            "slow_ok": {"type": "mock", "output": "ok", "delay_ms": 85},
+            "flaky_slow": {"type": "mock", "output": "ok", "fail_times": 2, "delay_ms": 85}
+        },
+        "tasks": [
+            {"id": "a", "agent": "slow_ok"},
+            {"id": "b", "agent": "flaky_slow", "depends_on": ["a"]}
+        ]
+    }));
+
+    // Run 1 fails at b (>= 85ms)
+    let st1 = h
+        .orch
+        .run(&wf, opts(&h), CancelToken::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(st1.status, RunStatus::Failed);
+    let d1 = st1.duration_ms.expect("d1");
+    assert!(d1 >= 80, "expected d1 >= 80, got {d1}");
+
+    // Resume 1 fails again at b (>= 85ms)
+    let st2 = h
+        .orch
+        .resume(
+            &st1.run_id,
+            veritas::ResumeOptions {
+                base_working_dir: Some(h._tmp.path().to_path_buf()),
+                ..Default::default()
+            },
+            CancelToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st2.status, RunStatus::Failed);
+    let d2 = st2.duration_ms.expect("d2");
+    assert!(
+        d2 >= d1 + 80,
+        "expected d2 ({d2}) >= d1 ({d1}) + 80"
+    );
+
+    // Resume 2 succeeds (>= 85ms)
+    let st3 = h
+        .orch
+        .resume(
+            &st1.run_id,
+            veritas::ResumeOptions {
+                base_working_dir: Some(h._tmp.path().to_path_buf()),
+                ..Default::default()
+            },
+            CancelToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st3.status, RunStatus::Succeeded);
+    let d3 = st3.duration_ms.expect("d3");
+    assert!(
+        d3 >= d2 + 80,
+        "expected d3 ({d3}) >= d2 ({d2}) + 80"
+    );
+
+    let evs = events_of(&h, &st3);
+    let last_finished = evs
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            RunEvent::RunFinished { duration_ms, .. } => Some(*duration_ms),
+            _ => None,
+        })
+        .expect("RunFinished event");
+    assert_eq!(last_finished, d3);
+}
