@@ -273,6 +273,13 @@ pub fn validate_and_plan(
                         fields.push((format!("agent.headers.{k}"), v, false));
                     }
                 }
+                Some(AgentConfig::Custom { kind, .. }) => {
+                    if kind.trim().is_empty() {
+                        errs.push(ValidationError::InvalidWorkflow(format!(
+                            "task '{id}' uses custom agent with empty kind"
+                        )));
+                    }
+                }
                 Some(AgentConfig::SubprocessJsonRpc { args, env, .. }) => {
                     for (i, a) in args.iter().enumerate() {
                         fields.push((format!("agent.args[{i}]"), a, true));
