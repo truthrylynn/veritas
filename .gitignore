@@ -1,0 +1,6 @@
+/target
+target/
+.veritas/
+.loom/
+*.tmp
+.DS_Store
