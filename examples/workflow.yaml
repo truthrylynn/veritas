@@ -1,0 +1,56 @@
+version: "1"
+name: example-yaml-pipeline
+description: 4-task diamond DAG example in YAML format
+
+vars:
+  project: veritas
+  env: local
+
+defaults:
+  agent: shell
+  concurrency: 4
+  timeout_secs: 60
+  fail_fast: false
+  retry:
+    max_attempts: 2
+    backoff_ms: 200
+
+agents:
+  shell:
+    type: process
+    command: sh
+    args:
+      - "-c"
+    output_mode: text
+  mock_reviewer:
+    type: mock
+    output: "Mock review passed for {{vars.project}}"
+    delay_ms: 10
+
+tasks:
+  - id: gather
+    description: Collect project metadata as JSON
+    args:
+      - "printf '{\"project\":\"%s\",\"env\":\"%s\",\"status\":\"ready\"}' \"{{vars.project}}\" \"{{vars.env}}\""
+
+  - id: analyze_shell
+    description: Inspect gathered JSON output via shell
+    depends_on:
+      - gather
+    args:
+      - "echo \"project={{tasks.gather.json.project}} status={{tasks.gather.json.status}}\""
+
+  - id: analyze_mock
+    description: Run deterministic mock review in parallel
+    agent: mock_reviewer
+    depends_on:
+      - gather
+
+  - id: summarize
+    description: Combine both parallel branches via stdin
+    depends_on:
+      - analyze_shell
+      - analyze_mock
+    prompt: "Shell: {{tasks.analyze_shell.output}} | Mock: {{tasks.analyze_mock.output}}"
+    args:
+      - cat
