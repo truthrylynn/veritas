@@ -81,6 +81,8 @@ pub enum Command {
         concurrency: Option<usize>,
         #[arg(long)]
         fail_fast: bool,
+        #[arg(long)]
+        force: bool,
         #[arg(long = "var", value_parser = parse_kv)]
         vars: Vec<(String, String)>,
     },
@@ -288,6 +290,7 @@ pub async fn execute(cli: Cli) -> Result<u8, VeritasError> {
             run_id,
             concurrency,
             fail_fast,
+            force,
             vars,
         } => {
             let vars: BTreeMap<String, String> = vars.into_iter().collect();
@@ -308,6 +311,7 @@ pub async fn execute(cli: Cli) -> Result<u8, VeritasError> {
                     ResumeOptions {
                         concurrency,
                         fail_fast: fail_fast.then_some(true),
+                        force,
                         vars,
                         base_working_dir: None,
                     },

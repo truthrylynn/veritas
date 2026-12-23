@@ -380,7 +380,10 @@ fn cli_resume_force_on_stale_running_run() {
     );
 
     // E3: nonexistent run with --force -> exit 3
-    let o_missing = veritas(d, &["--state-dir", "st", "resume", "nonexistent", "--force"]);
+    let o_missing = veritas(
+        d,
+        &["--state-dir", "st", "resume", "nonexistent", "--force"],
+    );
     assert_eq!(code(&o_missing), 3);
 
     // E4: invalid concurrency 0 with --force -> exit 2
@@ -401,7 +404,14 @@ fn cli_resume_force_on_stale_running_run() {
     // N3: resume with --force --json -> exit 0, step1 preserved, step2 re-executed
     let o_force = veritas(
         d,
-        &["--state-dir", "st", "resume", "stale-1", "--force", "--json"],
+        &[
+            "--state-dir",
+            "st",
+            "resume",
+            "stale-1",
+            "--force",
+            "--json",
+        ],
     );
     assert_eq!(code(&o_force), 0, "{}", text(&o_force.stderr));
     let v2 = stdout_json(&o_force);
