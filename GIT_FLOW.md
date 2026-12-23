@@ -8,12 +8,14 @@
 
 | 계층 | 브랜치명 | 역할 | 직접 커밋 / Push |
 | :--- | :--- | :--- | :--- |
-| **1. 운영** | `production` | 실제 서비스 운영 브랜치 (최종 배포 기준) | ❌ 금지 (PR/병합만 허용) |
+| **1. 운영** | `production` | 실제 서비스 운영 및 저장소 기본 브랜치 (최종 배포 기준, `main` 미사용) | ❌ 금지 (PR/병합만 허용) |
 | **2. 테스트** | `staging` | 운영 배포 전 통합 테스트 및 QA 검증 브랜치 | ❌ 금지 (PR/병합만 허용) |
 | **3. 당일 병합** | `review/{yyyymmdd}` | 당일(KST) 완료된 기능 및 수정 작업의 1차 병합 브랜치 (예: `review/20261224`, 없으면 `staging`에서 생성) | ❌ 금지 (에이전트 PR만 허용) |
 | **4. 기능 통합** | `feature/{기능명}` | 단위 기능별 작업 내용을 모으는 중간 병합 브랜치 | ❌ 금지 (하위 작업 브랜치 병합) |
 | **5. 봇 작업** | `{bot-name}/{작업내용}_{yyyymmdd}` | 개별 AI 에이전트가 실제 코드를 수정·테스트하는 격리 브랜치 | ✅ 허용 (Worktree 전용) |
 | **6. 긴급 수정** | `hotfix/{작업내용}_{yyyymmdd}` | `production` 운영 장애 긴급 대응용 격리 브랜치 | ✅ 허용 (Worktree 전용) |
+
+> **기본 브랜치 안내**: 이 저장소의 기본 브랜치는 `production`이며, `main` 브랜치는 사용하지 않습니다.
 
 ---
 
@@ -85,6 +87,11 @@ production
 6. **운영 배포 (`staging` → `production`)**
    - `staging` 검증이 완료되고 최종 승인이 떨어진 경우에만 `production`으로 병합 및 태그(`vX.Y.Z`)를 생성합니다.
 
+### 병합 및 브랜치 정리 원칙
+
+- **Rebase Merge 원칙**: 모든 PR·브랜치 병합은 `rebase merge` (`gh pr merge --rebase --delete-branch` 또는 `git rebase` 후 fast-forward)로 수행하여 **merge commit을 남기지 않습니다**. (`--no-ff` 등 merge commit을 생성하는 병합은 사용하지 않습니다.)
+- **머지된 브랜치 즉시 삭제**: 병합이 완료된 `{bot-name}/*`, `feat/*`, `feature/*`, `hotfix/*` 브랜치와 worktree는 로컬·원격(`origin`) 모두 즉시 삭제합니다.
+
 ### 긴급 수정(Hotfix) 흐름
 
 ```text
@@ -107,8 +114,10 @@ hotfix/{작업내용}_{yyyymmdd}
 
 ## 4. AI 에이전트(Bot) 필수 준수 사항
 
-1. **상위 브랜치 보호**: 에이전트는 어떤 경우에도 `production`, `staging`, `review/{yyyymmdd}` 브랜치에 직접 커밋하거나 `git push --force`를 실행할 수 없습니다.
-2. **승인 없는 병합 금지**: 작업 완료 시 변경 사항 요약과 테스트 결과를 보고하고, 사용자의 명시적 승인 없이 `review/{yyyymmdd}` 이상의 상위 브랜치로 자동 병합하지 않습니다.
-3. **충돌 처리**: 병합 중 충돌(Conflict)이 발생하면 임의로 코드를 덮어쓰지 않고 즉시 작업을 중단한 뒤 충돌 파일과 원인을 보고합니다.
-4. **브랜치 정리**: `review/{yyyymmdd}` 및 `staging` 병합이 완료된 `{bot-name}/*`, `hotfix/*` 작업 브랜치와 worktree는 중복 방지를 위해 정리합니다.
-5. **히스토리 오염 방지**: 작업 중 다른 에이전트의 브랜치나 관련 없는 파일을 임의로 수정하지 않습니다.
+1. **기본 브랜치 `production` 사용**: 저장소의 기본 브랜치는 `production`이며 `main` 브랜치는 사용하지 않습니다.
+2. **상위 브랜치 보호**: 에이전트는 어떤 경우에도 `production`, `staging`, `review/{yyyymmdd}` 브랜치에 직접 커밋하거나 `git push --force`를 실행할 수 없습니다.
+3. **승인 없는 병합 금지**: 작업 완료 시 변경 사항 요약과 테스트 결과를 보고하고, 사용자의 명시적 승인 없이 `review/{yyyymmdd}` 이상의 상위 브랜치로 자동 병합하지 않습니다.
+4. **Rebase Merge 원칙**: 모든 PR·브랜치 병합은 `rebase merge`(`gh pr merge --rebase --delete-branch` 또는 `git rebase` 후 fast-forward)로 수행하여 merge commit을 남기지 않습니다.
+5. **충돌 처리**: 병합 또는 리베이스 중 충돌(Conflict)이 발생하면 임의로 코드를 덮어쓰지 않고 즉시 작업을 중단한 뒤 충돌 파일과 원인을 보고합니다.
+6. **병합 완료 브랜치 즉시 삭제**: 병합이 완료된 `{bot-name}/*`, `feat/*`, `feature/*`, `hotfix/*` 브랜치와 worktree는 로컬·원격(`origin`) 모두 즉시 삭제합니다 (`gh pr merge --rebase --delete-branch` 활용, 필요 시 `git worktree remove`, `git branch -d`, `git push origin --delete <branch>`).
+7. **히스토리 오염 방지**: 작업 중 다른 에이전트의 브랜치나 관련 없는 파일을 임의로 수정하지 않습니다.
