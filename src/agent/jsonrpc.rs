@@ -2,12 +2,16 @@
 
 use std::collections::BTreeMap;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
+use crate::agent::process::{
+    Captured, ProcessGroupGuard, configure_process_group, kill_process_group, read_limited,
+};
 use crate::agent::{AgentRequest, AgentResponse, AgentRunner, detect_json};
 use crate::cancel::CancelToken;
 use crate::error::AgentError;
@@ -46,6 +50,7 @@ impl AgentRunner for SubprocessJsonRpcAgent {
             method,
             output_mode,
             max_output_bytes,
+            env,
             ..
         } = &req.agent_config
         else {
@@ -54,37 +59,19 @@ impl AgentRunner for SubprocessJsonRpcAgent {
             ));
         };
 
-        let mut cmd = Command::new(command);
-        cmd.args(args);
-        cmd.args(&req.extra_args);
-        cmd.current_dir(&req.working_dir);
-        cmd.envs(&req.env);
-        cmd.env("VERITAS_RUN_ID", &req.run_id);
-        cmd.env("VERITAS_WORKFLOW_NAME", &req.workflow_name);
-        cmd.env("VERITAS_TASK_ID", &req.task_id);
-        cmd.env("VERITAS_ATTEMPT", req.attempt.to_string());
-        cmd.stdin(Stdio::piped());
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
-        cmd.kill_on_drop(true);
+        let prompt = req.prompt.clone().unwrap_or_default();
+        let final_args: Vec<String> = args
+            .iter()
+            .chain(req.extra_args.iter())
+            .map(|a| a.replace("{{prompt}}", &prompt))
+            .collect();
 
-        let start = Instant::now();
-        let mut child = cmd.spawn().map_err(|source| AgentError::SpawnFailed {
-            command: command.clone(),
-            source,
-        })?;
-
-        let mut stdin = child.stdin.take().expect("stdin piped");
-        let stdout = child.stdout.take().expect("stdout piped");
-        let stderr = child.stderr.take().expect("stderr piped");
-
-        let max_bytes = *max_output_bytes;
-        let stderr_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let mut r = stderr.take(max_bytes as u64);
-            let _ = r.read_to_end(&mut buf).await;
-            String::from_utf8_lossy(&buf).into_owned()
-        });
+        let mut env_map: BTreeMap<String, String> = env.clone();
+        env_map.extend(req.env.clone());
+        env_map.insert("VERITAS_RUN_ID".into(), req.run_id.clone());
+        env_map.insert("VERITAS_WORKFLOW_NAME".into(), req.workflow_name.clone());
+        env_map.insert("VERITAS_TASK_ID".into(), req.task_id.clone());
+        env_map.insert("VERITAS_ATTEMPT".into(), req.attempt.to_string());
 
         let rpc_req = json!({
             "jsonrpc": "2.0",
@@ -102,15 +89,38 @@ impl AgentRunner for SubprocessJsonRpcAgent {
         let mut line_bytes = serde_json::to_vec(&rpc_req)
             .map_err(|e| AgentError::Execution(format!("failed to serialize request: {e}")))?;
         line_bytes.push(b'\n');
-        stdin
-            .write_all(&line_bytes)
-            .await
-            .map_err(|e| AgentError::Execution(format!("failed to write stdin: {e}")))?;
-        stdin
-            .flush()
-            .await
-            .map_err(|e| AgentError::Execution(format!("failed to flush stdin: {e}")))?;
-        drop(stdin);
+
+        let mut cmd = Command::new(command);
+        cmd.args(&final_args);
+        cmd.current_dir(&req.working_dir);
+        cmd.envs(&env_map);
+        cmd.stdin(Stdio::piped());
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        cmd.kill_on_drop(true);
+        configure_process_group(&mut cmd);
+
+        let start = Instant::now();
+        let mut child = cmd.spawn().map_err(|source| AgentError::SpawnFailed {
+            command: command.clone(),
+            source,
+        })?;
+        let mut pg_guard = ProcessGroupGuard::new(child.id());
+
+        let mut stdin = child.stdin.take().expect("stdin piped");
+        let stdout = child.stdout.take().expect("stdout piped");
+        let stderr = child.stderr.take().expect("stderr piped");
+
+        let max_bytes = *max_output_bytes;
+        let err_buf = Arc::new(Mutex::new(Captured::default()));
+        let mut stderr_task = tokio::spawn(read_limited(stderr, max_bytes, err_buf.clone()));
+
+        let stdin_task: tokio::task::JoinHandle<std::io::Result<()>> = tokio::spawn(async move {
+            stdin.write_all(&line_bytes).await?;
+            stdin.flush().await?;
+            stdin.shutdown().await?;
+            Ok(())
+        });
 
         let mut reader = BufReader::new(stdout);
         let timeout_secs = req.timeout.as_secs().max(1);
@@ -123,14 +133,23 @@ impl AgentRunner for SubprocessJsonRpcAgent {
             line.clear();
             tokio::select! {
                 read_res = reader.read_line(&mut line) => {
-                    let n = read_res.map_err(|e| AgentError::Execution(format!("stdout read error: {e}")))?;
+                    let n = match read_res {
+                        Ok(n) => n,
+                        Err(e) => {
+                            stdin_task.abort();
+                            kill_process_group(&mut child, &mut pg_guard).await;
+                            stderr_task.abort();
+                            return Err(AgentError::Execution(format!("stdout read error: {e}")));
+                        }
+                    };
                     if n == 0 {
                         break None;
                     }
                     total_bytes += n;
                     if total_bytes > max_bytes {
-                        let _ = child.kill().await;
-                        let _ = child.wait().await;
+                        stdin_task.abort();
+                        kill_process_group(&mut child, &mut pg_guard).await;
+                        stderr_task.abort();
                         return Err(AgentError::InvalidOutput(format!(
                             "JSON-RPC stdout exceeded max_output_bytes ({max_bytes})"
                         )));
@@ -139,9 +158,17 @@ impl AgentRunner for SubprocessJsonRpcAgent {
                     if trimmed.is_empty() {
                         continue;
                     }
-                    let val: Value = serde_json::from_str(trimmed).map_err(|e| {
-                        AgentError::InvalidOutput(format!("invalid JSON-RPC line '{trimmed}': {e}"))
-                    })?;
+                    let val: Value = match serde_json::from_str(trimmed) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            stdin_task.abort();
+                            kill_process_group(&mut child, &mut pg_guard).await;
+                            stderr_task.abort();
+                            return Err(AgentError::InvalidOutput(format!(
+                                "invalid JSON-RPC line '{trimmed}': {e}"
+                            )));
+                        }
+                    };
                     // Ignore notifications (no id or null id)
                     let is_match = val.get("id").and_then(|v| v.as_i64()) == Some(1);
                     if is_match {
@@ -149,46 +176,92 @@ impl AgentRunner for SubprocessJsonRpcAgent {
                     }
                 }
                 _ = &mut sleep => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    stdin_task.abort();
+                    kill_process_group(&mut child, &mut pg_guard).await;
+                    stderr_task.abort();
                     return Err(AgentError::Timeout { timeout_secs });
                 }
                 _ = cancel.cancelled() => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    stdin_task.abort();
+                    kill_process_group(&mut child, &mut pg_guard).await;
+                    stderr_task.abort();
                     return Err(AgentError::Cancelled);
                 }
             }
         };
 
         let Some(resp) = response_val else {
-            let status = child
-                .wait()
+            let status = match child.wait().await {
+                Ok(s) => s,
+                Err(e) => {
+                    stdin_task.abort();
+                    kill_process_group(&mut child, &mut pg_guard).await;
+                    stderr_task.abort();
+                    return Err(AgentError::Execution(e.to_string()));
+                }
+            };
+            if tokio::time::timeout(Duration::from_secs(2), &mut stderr_task)
                 .await
-                .map_err(|e| AgentError::Execution(e.to_string()))?;
-            let stderr_text = stderr_task.await.unwrap_or_default();
+                .is_err()
+            {
+                pg_guard.kill_group();
+                stderr_task.abort();
+            }
+            pg_guard.disarm();
+            let stderr_text = {
+                let g = err_buf.lock().unwrap();
+                String::from_utf8_lossy(&g.data).into_owned()
+            };
             let code = status.code().unwrap_or(-1);
             if !status.success() {
+                stdin_task.abort();
                 return Err(AgentError::NonZeroExit {
                     code,
                     stdout: String::new(),
                     stderr: stderr_text,
                 });
             }
+            if let Ok(Ok(Err(e))) =
+                tokio::time::timeout(Duration::from_millis(200), stdin_task).await
+                && e.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return Err(AgentError::Execution(format!("failed to write stdin: {e}")));
+            }
             return Err(AgentError::InvalidOutput(
                 "subprocess exited without returning a JSON-RPC response".into(),
             ));
         };
 
-        // Give child a short grace period to exit cleanly, then kill if still running.
+        stdin_task.abort();
+
+        // Give child a short grace period to exit cleanly, then kill process group if still running.
         if tokio::time::timeout(GRACE_EXIT, child.wait())
             .await
             .is_err()
         {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            kill_process_group(&mut child, &mut pg_guard).await;
+        } else {
+            if tokio::time::timeout(Duration::from_secs(2), &mut stderr_task)
+                .await
+                .is_err()
+            {
+                pg_guard.kill_group();
+                stderr_task.abort();
+            }
+            pg_guard.disarm();
         }
-        let stderr_text = stderr_task.await.unwrap_or_default();
+        if !stderr_task.is_finished()
+            && tokio::time::timeout(Duration::from_secs(2), &mut stderr_task)
+                .await
+                .is_err()
+        {
+            stderr_task.abort();
+        }
+
+        let (stderr_text, err_trunc) = {
+            let g = err_buf.lock().unwrap();
+            (String::from_utf8_lossy(&g.data).into_owned(), g.truncated)
+        };
 
         if let Some(err_obj) = resp.get("error") {
             let code = err_obj
@@ -241,13 +314,18 @@ impl AgentRunner for SubprocessJsonRpcAgent {
             }
         };
 
+        let mut metadata = BTreeMap::new();
+        if err_trunc {
+            metadata.insert("stderr_truncated".to_string(), Value::Bool(true));
+        }
+
         Ok(AgentResponse {
             output,
             stderr: stderr_text,
             json_output,
             exit_code: 0,
             duration_ms: start.elapsed().as_millis() as u64,
-            metadata: BTreeMap::new(),
+            metadata,
         })
     }
 }
@@ -570,7 +648,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_exact.stderr.len(), 1024);
-        assert!(resp_exact.metadata.get("stderr_truncated").is_none());
+        assert!(!resp_exact.metadata.contains_key("stderr_truncated"));
 
         // Boundary + 1: 1025 bytes -> stderr_truncated == true
         let s_plus1 = r#"read line; head -c 1025 /dev/zero | tr '\0' 'e' >&2; echo '{"jsonrpc":"2.0","id":1,"result":"ok"}'"#;
