@@ -40,7 +40,7 @@ flowchart TD
     Store["RunStore<br/>(.veritas/runs/&lt;run_id&gt;/ state.json, events.jsonl, outputs/)"]
     Reg["AgentRegistry"]
     Proc["ProcessAgent<br/>(tokio::process::Command)"]
-    Http["HttpLlmAgent<br/>(OpenAI / Anthropic HTTP)"]
+    Http["HttpLlmAgent<br/>(OpenAI-compatible HTTP)"]
     Rpc["SubprocessJsonRpcAgent<br/>(JSON-RPC 2.0 stdio)"]
     Mock["MockAgent<br/>(Deterministic Test Runner)"]
 
@@ -102,7 +102,7 @@ tempfile = "3"
 
 > **의존성 선정 노트**:
 > - 워크플로우 포맷은 JSON을 기본으로 하되 YAML(`serde_yaml_ng`)과 TOML(`toml`) 입력도 지원한다.
-> - `reqwest`(rustls)를 통해 외부 네이티브 TLS 의존성 없이 `HttpLlmAgent`(OpenAI-compatible / Anthropic)를 지원한다.
+> - `reqwest`(rustls)를 통해 외부 네이티브 TLS 의존성 없이 `HttpLlmAgent`(OpenAI-compatible HTTP API)를 지원한다.
 > - `async-trait`은 `Arc<dyn AgentRunner>` 기반 동적 디스패치를 간결하고 안전하게 유지하기 위해 포함한다.
 > - 취소 토큰은 `tokio-util`을 추가하는 대신 `tokio::sync::watch` 기반 경량 `CancelToken`(약 30줄)으로 구현한다.
 > - CLI 통합 테스트는 `std::process::Command::new(env!("CARGO_BIN_EXE_veritas"))`과 `tempfile`만 사용해 추가 테스트 프레임워크 의존성을 배제한다.
@@ -205,8 +205,6 @@ pub enum AgentConfig {
         #[serde(default)]
         args: Vec<String>,
         #[serde(default)]
-        env: BTreeMap<String, String>,
-        #[serde(default)]
         working_dir: Option<PathBuf>,
         #[serde(default)]
         stdin_template: Option<String>,
@@ -214,6 +212,8 @@ pub enum AgentConfig {
         output_mode: OutputMode,
         #[serde(default = "default_max_output_bytes")]
         max_output_bytes: usize,   // 기본값: 1_048_576 (1 MiB)
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
     },
     Mock {
         #[serde(default)]
@@ -226,6 +226,40 @@ pub enum AgentConfig {
         delay_ms: u64,             // 기본값: 0
         #[serde(default)]
         fail_times: u32,           // 처음 N회 시도 실패 후 성공 시뮬레이션
+    },
+    HttpLlm {
+        endpoint: String,
+        model: String,
+        #[serde(default)]
+        api_key_env: Option<String>,
+        #[serde(default)]
+        system_prompt: Option<String>,
+        #[serde(default)]
+        temperature: Option<f32>,
+        #[serde(default)]
+        max_tokens: Option<u32>,
+        #[serde(default)]
+        output_mode: OutputMode,
+        #[serde(default = "default_max_output_bytes")]
+        max_output_bytes: usize,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        headers: BTreeMap<String, String>,
+    },
+    #[serde(rename = "subprocess_jsonrpc")]
+    SubprocessJsonRpc {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default = "default_jsonrpc_method")]
+        method: String,            // 기본값: "task/execute"
+        #[serde(default)]
+        working_dir: Option<PathBuf>,
+        #[serde(default)]
+        output_mode: OutputMode,
+        #[serde(default = "default_max_output_bytes")]
+        max_output_bytes: usize,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
     },
 }
 
@@ -484,6 +518,12 @@ pub enum ValidationError {
     },
     #[error("task '{task_id}' references task '{referenced}' in template, but '{referenced}' is not an upstream dependency")]
     NonAncestorTaskRef { task_id: String, referenced: String },
+    #[error("invalid workflow definition: {0}")]
+    InvalidWorkflow(String),
+    #[error("unsupported workflow format for '{path}' (extension '{extension}'); expected .json, .toml, .yaml, or .yml")]
+    UnsupportedFormat { path: PathBuf, extension: String },
+    #[error("cannot resume run '{run_id}': {reason}")]
+    CannotResume { run_id: String, reason: String },
     #[error("multiple validation errors:\n{}", .0.iter().map(|e| format!("  - {e}")).collect::<Vec<_>>().join("\n"))]
     Multiple(Vec<ValidationError>),
 }
@@ -520,6 +560,10 @@ pub enum AgentError {
     Cancelled,
     #[error("invalid output: {0}")]
     InvalidOutput(String),
+    #[error("HTTP status {status}: {body}")]
+    HttpStatus { status: u16, body: String },
+    #[error("JSON-RPC error {code}: {message}")]
+    JsonRpc { code: i64, message: String },
     #[error("agent execution failed: {0}")]
     Execution(String),
 }
@@ -607,7 +651,7 @@ pub struct AgentRegistry {
 }
 
 impl AgentRegistry {
-    pub fn with_defaults() -> Self; // "process" -> ProcessAgent, "mock" -> MockAgent 등록
+    pub fn with_defaults() -> Self; // "process", "mock", "http_llm", "subprocess_jsonrpc" 등록
     pub fn register(&mut self, runner: Arc<dyn AgentRunner>);
     pub fn get(&self, kind: &str) -> Option<Arc<dyn AgentRunner>>;
 }
@@ -673,6 +717,7 @@ impl AgentRegistry {
 | `{{task.id}}` | 현재 태스크 ID |
 | `{{vars.<key>}}` | `workflow.vars` + CLI `--var key=val` 병합 결과 |
 | `{{tasks.<dep_id>.output}}` | 선행 태스크 `dep_id`의 `stdout`에서 끝 개행을 제거한 문자열(`output.trim_end_matches(['\r', '\n'])`). 셸 인자 치환 시 의도치 않은 개행 깨짐을 방지한다 |
+| `{{tasks.<dep_id>.json}}` | 선행 태스크의 `json_output` 전체 JSON 문자열 |
 | `{{tasks.<dep_id>.json.<dot.path>}}` | 선행 태스크의 `json_output`에서 점(`.`) 경로 탐색. 문자열이면 따옴표 없이 값만, 그 외 JSON 값이면 compact JSON 문자열로 치환 |
 | `{{tasks.<dep_id>.exit_code}}` | 선행 태스크의 종료 코드 문자열 |
 | `{{prompt}}` | `ProcessAgent`의 `args`에서만 허용되는 예약 토큰 (정적 검증에서 허용 처리) |
@@ -950,9 +995,9 @@ GLOBAL OPTIONS:
 
 #### 2) `veritas validate <WORKFLOW>`
 - **인자/옵션**:
-  - `WORKFLOW`: 워크플로우 JSON 파일 경로
+  - `WORKFLOW`: 워크플로우 파일 경로 (`.json`, `.toml`, `.yaml`/`.yml`)
   - `--var <KEY=VALUE>` (반복 가능): 템플릿 변수 오버라이드
-- **동작**: JSON 파싱 → `validate_and_plan()` 실행.
+- **동작**: 확장자별 파싱 → `validate_and_plan()` 실행.
 - **성공 출력**:
   - 일반 모드: 워크플로우 이름, 태스크 수, 에이전트 목록, 실행 레이어(`Layer 0: [gather]`, `Layer 1: [analyze_a, analyze_b]`, ...).
   - `--json` 모드: `{ "valid": true, "workflow_name": "...", "task_count": 4, "topological_order": [...], "layers": [[...]] }`.
@@ -960,7 +1005,7 @@ GLOBAL OPTIONS:
 
 #### 3) `veritas run <WORKFLOW>`
 - **인자/옵션**:
-  - `WORKFLOW`: 워크플로우 JSON 파일 경로
+  - `WORKFLOW`: 워크플로우 파일 경로 (`.json`, `.toml`, `.yaml`/`.yml`)
   - `-c, --concurrency <N>`: 최대 동시 실행 태스크 수 (미지정 시 `workflow.defaults.concurrency`)
   - `--dry-run`: 실제 에이전트를 실행하거나 `.veritas/runs/`에 기록하지 않고 실행 계획(레이어, 해석된 에이전트, 타임아웃, 재시도 정책, 정적 템플릿 검증 결과)만 출력 후 종료 코드 `0`
   - `--fail-fast`: 첫 실패 시 즉시 나머지 태스크 취소
@@ -982,6 +1027,7 @@ GLOBAL OPTIONS:
   - `RUN_ID`: 재개할 실행 ID, 고유 접두사, 또는 `"latest"`
   - `-c, --concurrency <N>`: 최대 동시 실행 태스크 수 오버라이드
   - `--fail-fast`: 첫 실패 시 즉시 나머지 태스크 취소
+  - `--var <KEY=VALUE>` (반복 가능): 템플릿 변수 오버라이드
 - **동작**: 저장된 `workflow.json`, `state.json`, `outputs/`를 복원해 이미 `Succeeded`인 태스크는 건너뛰고 `Failed`/`Cancelled`/`Skipped`/`Pending` 태스크부터 이어서 실행한다.
 
 #### 6) `veritas list`
@@ -1099,7 +1145,7 @@ cargo fmt --check
 
 ## 11. 확장 기능 (구현 완료 및 향후 포인트)
 - **구현 완료된 확장 기능**:
-  - `HttpLlmAgent` (`src/agent/http_llm.rs`): OpenAI-compatible 및 Anthropic HTTP API 기반 LLM 에이전트 실행기.
+  - `HttpLlmAgent` (`src/agent/http_llm.rs`): OpenAI-compatible Chat Completions HTTP API 기반 LLM 에이전트 실행기.
   - `SubprocessJsonRpcAgent` (`src/agent/jsonrpc.rs`): JSON-RPC 2.0 stdio 프로토콜 기반 서브프로세스 에이전트 실행기.
   - `veritas resume <RUN_ID>`: `state.json`과 `outputs/`를 기반으로 `Succeeded` 태스크를 건너뛰고 `Failed`/`Cancelled` 지점부터 재실행.
   - JSON/YAML/TOML 워크플로우 입력 지원: 파일 확장자(`.json`, `.yaml`/`.yml`, `.toml`)에 따라 자동 파싱.
