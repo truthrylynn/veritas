@@ -214,6 +214,16 @@ pub enum AgentConfig {
         max_output_bytes: usize,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         headers: BTreeMap<String, String>,
+        #[serde(default)]
+        provider: LlmProvider,
+        #[serde(default)]
+        anthropic_version: Option<String>,
+    },
+    /// Extension point: dispatched to a runner registered under `kind`.
+    Custom {
+        kind: String,
+        #[serde(default)]
+        config: serde_json::Value,
     },
     #[serde(rename = "subprocess_jsonrpc")]
     SubprocessJsonRpc {
@@ -235,8 +245,9 @@ pub enum AgentConfig {
 
 impl AgentConfig {
     /// Runner kind used for registry lookup.
-    pub fn kind(&self) -> &'static str {
+    pub fn kind(&self) -> &str {
         match self {
+            AgentConfig::Custom { kind, .. } => kind.as_str(),
             AgentConfig::Process { .. } => "process",
             AgentConfig::Mock { .. } => "mock",
             AgentConfig::HttpLlm { .. } => "http_llm",
@@ -249,9 +260,18 @@ impl AgentConfig {
             AgentConfig::Process { output_mode, .. }
             | AgentConfig::HttpLlm { output_mode, .. }
             | AgentConfig::SubprocessJsonRpc { output_mode, .. } => *output_mode,
-            AgentConfig::Mock { .. } => OutputMode::Text,
+            AgentConfig::Mock { .. } | AgentConfig::Custom { .. } => OutputMode::Text,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LlmProvider {
+    #[serde(rename = "openai")]
+    #[default]
+    OpenAi,
+    #[serde(rename = "anthropic")]
+    Anthropic,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

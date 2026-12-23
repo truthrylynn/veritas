@@ -461,7 +461,7 @@ impl Engine {
                 }
                 agent_wd = working_dir.clone();
             }
-            AgentConfig::Mock { .. } => {}
+            AgentConfig::Mock { .. } | AgentConfig::Custom { .. } => {}
         }
         for (k, v) in &spec.env {
             env.insert(k.clone(), render(v)?);
