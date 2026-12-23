@@ -408,4 +408,256 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, AgentError::InvalidOutput(_)), "got {err:?}");
     }
+
+    #[cfg(unix)]
+    fn pid_is_alive(pid: u32) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_pidfile(path: &std::path::Path) -> u32 {
+        for _ in 0..100 {
+            if let Ok(content) = std::fs::read_to_string(path)
+                && let Ok(pid) = content.trim().parse::<u32>()
+            {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("pidfile {} was not populated in time", path.display());
+    }
+
+    #[cfg(unix)]
+    async fn assert_pid_gone_within_200ms(pid: u32) {
+        for _ in 0..10 {
+            if !pid_is_alive(pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        panic!("grandchild pid {pid} is still alive after 200ms");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grandchild_cleaned_up_on_timeout_cancel_and_grace_exit() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Timeout
+        let pidfile1 = tmp.path().join("rpc-timeout.pid");
+        let script1 = format!("sleep 30 & echo $! > '{}'; wait", pidfile1.display());
+        let mut req1 = AgentRequest::new("t1", rpc_cfg(&script1, OutputMode::Text));
+        req1.timeout = Duration::from_millis(300);
+        let err1 = SubprocessJsonRpcAgent::new()
+            .execute(req1, CancelToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err1, AgentError::Timeout { .. }), "got {err1:?}");
+        let pid1 = wait_for_pidfile(&pidfile1).await;
+        assert_pid_gone_within_200ms(pid1).await;
+
+        // 2. CancelToken
+        let pidfile2 = tmp.path().join("rpc-cancel.pid");
+        let script2 = format!("sleep 30 & echo $! > '{}'; wait", pidfile2.display());
+        let req2 = AgentRequest::new("t1", rpc_cfg(&script2, OutputMode::Text));
+        let cancel = CancelToken::new();
+        let c2 = cancel.clone();
+        let handle2 =
+            tokio::spawn(async move { SubprocessJsonRpcAgent::new().execute(req2, c2).await });
+        let pid2 = wait_for_pidfile(&pidfile2).await;
+        cancel.cancel();
+        let err2 = handle2.await.unwrap().unwrap_err();
+        assert!(matches!(err2, AgentError::Cancelled), "got {err2:?}");
+        assert_pid_gone_within_200ms(pid2).await;
+
+        // 3. GRACE_EXIT exceeded
+        let pidfile3 = tmp.path().join("rpc-grace.pid");
+        let script3 = format!(
+            r#"read line; sleep 30 & echo $! > '{}'; echo '{{"jsonrpc":"2.0","id":1,"result":"ok"}}'; wait"#,
+            pidfile3.display()
+        );
+        let req3 = AgentRequest::new("t1", rpc_cfg(&script3, OutputMode::Text));
+        let resp3 = SubprocessJsonRpcAgent::new()
+            .execute(req3, CancelToken::new())
+            .await
+            .unwrap();
+        assert_eq!(resp3.output, "ok");
+        let pid3 = wait_for_pidfile(&pidfile3).await;
+        assert_pid_gone_within_200ms(pid3).await;
+    }
+
+    #[tokio::test]
+    async fn prompt_placeholder_substituted_in_args_and_extra_args() {
+        let cfg = AgentConfig::SubprocessJsonRpc {
+            command: "sh".into(),
+            args: vec![
+                "-c".into(),
+                r#"read line; printf '{"jsonrpc":"2.0","id":1,"result":"%s|%s"}\n' '{{prompt}}' "$1""#
+                    .into(),
+                "--".into(),
+            ],
+            method: "task/execute".into(),
+            working_dir: None,
+            output_mode: OutputMode::Text,
+            max_output_bytes: 1_048_576,
+            env: BTreeMap::new(),
+        };
+
+        let mut req = AgentRequest::new("t1", cfg.clone());
+        req.prompt = Some("hello".into());
+        req.extra_args = vec!["extra-{{prompt}}".into()];
+        let resp = SubprocessJsonRpcAgent::new()
+            .execute(req, CancelToken::new())
+            .await
+            .unwrap();
+        assert_eq!(resp.output, "hello|extra-hello");
+
+        // prompt: None -> substituted with empty string
+        let mut req_none = AgentRequest::new("t1", cfg);
+        req_none.prompt = None;
+        req_none.extra_args = vec!["extra-{{prompt}}".into()];
+        let resp_none = SubprocessJsonRpcAgent::new()
+            .execute(req_none, CancelToken::new())
+            .await
+            .unwrap();
+        assert_eq!(resp_none.output, "|extra-");
+    }
+
+    #[tokio::test]
+    async fn large_stderr_drained_and_truncation_boundary_checked() {
+        let mk_cfg = |script: &str, max_bytes: usize| AgentConfig::SubprocessJsonRpc {
+            command: "sh".into(),
+            args: vec!["-c".into(), script.into()],
+            method: "task/execute".into(),
+            working_dir: None,
+            output_mode: OutputMode::Text,
+            max_output_bytes: max_bytes,
+            env: BTreeMap::new(),
+        };
+
+        // 200KB stderr with max_output_bytes = 1024 -> no deadlock, truncated == true
+        let s_200k = r#"read line; head -c 204800 /dev/zero | tr '\0' 'e' >&2; echo '{"jsonrpc":"2.0","id":1,"result":"ok"}'"#;
+        let mut req = AgentRequest::new("t1", mk_cfg(s_200k, 1024));
+        req.timeout = Duration::from_secs(5);
+        let resp = SubprocessJsonRpcAgent::new()
+            .execute(req, CancelToken::new())
+            .await
+            .unwrap();
+        assert_eq!(resp.output, "ok");
+        assert_eq!(resp.stderr.len(), 1024);
+        assert_eq!(
+            resp.metadata.get("stderr_truncated"),
+            Some(&Value::Bool(true))
+        );
+
+        // Exact boundary: 1024 bytes -> stderr_truncated NOT set
+        let s_exact = r#"read line; head -c 1024 /dev/zero | tr '\0' 'e' >&2; echo '{"jsonrpc":"2.0","id":1,"result":"ok"}'"#;
+        let mut req_exact = AgentRequest::new("t1", mk_cfg(s_exact, 1024));
+        req_exact.timeout = Duration::from_secs(5);
+        let resp_exact = SubprocessJsonRpcAgent::new()
+            .execute(req_exact, CancelToken::new())
+            .await
+            .unwrap();
+        assert_eq!(resp_exact.stderr.len(), 1024);
+        assert!(resp_exact.metadata.get("stderr_truncated").is_none());
+
+        // Boundary + 1: 1025 bytes -> stderr_truncated == true
+        let s_plus1 = r#"read line; head -c 1025 /dev/zero | tr '\0' 'e' >&2; echo '{"jsonrpc":"2.0","id":1,"result":"ok"}'"#;
+        let mut req_plus1 = AgentRequest::new("t1", mk_cfg(s_plus1, 1024));
+        req_plus1.timeout = Duration::from_secs(5);
+        let resp_plus1 = SubprocessJsonRpcAgent::new()
+            .execute(req_plus1, CancelToken::new())
+            .await
+            .unwrap();
+        assert_eq!(resp_plus1.stderr.len(), 1024);
+        assert_eq!(
+            resp_plus1.metadata.get("stderr_truncated"),
+            Some(&Value::Bool(true))
+        );
+    }
+
+    #[tokio::test]
+    async fn large_stdin_concurrent_response_broken_pipe_and_timeout_cancel() {
+        let large_prompt = "a".repeat(512 * 1024);
+
+        // 1. Normal response with 512KB prompt
+        let mut req1 = AgentRequest::new(
+            "t1",
+            rpc_cfg(
+                r#"cat >/dev/null; echo '{"jsonrpc":"2.0","id":1,"result":"ok"}'"#,
+                OutputMode::Text,
+            ),
+        );
+        req1.prompt = Some(large_prompt.clone());
+        req1.timeout = Duration::from_secs(5);
+        let resp1 = SubprocessJsonRpcAgent::new()
+            .execute(req1, CancelToken::new())
+            .await
+            .unwrap();
+        assert_eq!(resp1.output, "ok");
+
+        // 2. Child ignores stdin and replies immediately (BrokenPipe on stdin write) -> normal response wins
+        let mut req2 = AgentRequest::new(
+            "t1",
+            rpc_cfg(
+                r#"echo '{"jsonrpc":"2.0","id":1,"result":"fast"}'"#,
+                OutputMode::Text,
+            ),
+        );
+        req2.prompt = Some(large_prompt.clone());
+        req2.timeout = Duration::from_secs(5);
+        let resp2 = SubprocessJsonRpcAgent::new()
+            .execute(req2, CancelToken::new())
+            .await
+            .unwrap();
+        assert_eq!(resp2.output, "fast");
+
+        // 3. Child blocks without reading stdin (sleep 10) -> Timeout within ~200ms
+        let mut req3 = AgentRequest::new("t1", rpc_cfg("sleep 10", OutputMode::Text));
+        req3.prompt = Some(large_prompt.clone());
+        req3.timeout = Duration::from_millis(200);
+        let t3 = Instant::now();
+        let err3 = SubprocessJsonRpcAgent::new()
+            .execute(req3, CancelToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err3, AgentError::Timeout { .. }), "got {err3:?}");
+        assert!(
+            t3.elapsed() < Duration::from_secs(2),
+            "timeout took too long: {:?}",
+            t3.elapsed()
+        );
+
+        // 4. Child blocks without reading stdin (sleep 10) -> Cancelled within ~200ms
+        let mut req4 = AgentRequest::new("t1", rpc_cfg("sleep 10", OutputMode::Text));
+        req4.prompt = Some(large_prompt);
+        let cancel = CancelToken::new();
+        let c4 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            c4.cancel();
+        });
+        let t4 = Instant::now();
+        let err4 = SubprocessJsonRpcAgent::new()
+            .execute(req4, cancel)
+            .await
+            .unwrap_err();
+        assert!(matches!(err4, AgentError::Cancelled), "got {err4:?}");
+        assert!(
+            t4.elapsed() < Duration::from_secs(2),
+            "cancel took too long: {:?}",
+            t4.elapsed()
+        );
+    }
 }
