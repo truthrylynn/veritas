@@ -415,4 +415,101 @@ mod tests {
             Err(AgentError::Execution(_))
         ));
     }
+
+    #[cfg(unix)]
+    fn pid_is_alive(pid: u32) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_pidfile(path: &std::path::Path) -> u32 {
+        for _ in 0..100 {
+            if let Ok(content) = std::fs::read_to_string(path)
+                && let Ok(pid) = content.trim().parse::<u32>()
+            {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("pidfile {} was not populated in time", path.display());
+    }
+
+    #[cfg(unix)]
+    async fn assert_pid_gone_within_200ms(pid: u32) {
+        for _ in 0..10 {
+            if !pid_is_alive(pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Clean up leaked test process before failing the assertion.
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        panic!("grandchild pid {pid} is still alive after 200ms");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grandchild_cleaned_up_on_timeout_cancel_and_abort() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Timeout
+        let pidfile1 = tmp.path().join("timeout.pid");
+        let script1 = format!("sleep 30 & echo $! > '{}'; wait", pidfile1.display());
+        let mut req1 = sh(&script1);
+        req1.timeout = Duration::from_millis(300);
+        let err1 = ProcessAgent::new()
+            .execute(req1, CancelToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err1, AgentError::Timeout { .. }), "got {err1:?}");
+        let pid1 = wait_for_pidfile(&pidfile1).await;
+        assert_pid_gone_within_200ms(pid1).await;
+
+        // 2. CancelToken
+        let pidfile2 = tmp.path().join("cancel.pid");
+        let script2 = format!("sleep 30 & echo $! > '{}'; wait", pidfile2.display());
+        let req2 = sh(&script2);
+        let cancel = CancelToken::new();
+        let c2 = cancel.clone();
+        let handle2 = tokio::spawn(async move { ProcessAgent::new().execute(req2, c2).await });
+        let pid2 = wait_for_pidfile(&pidfile2).await;
+        cancel.cancel();
+        let err2 = handle2.await.unwrap().unwrap_err();
+        assert!(matches!(err2, AgentError::Cancelled), "got {err2:?}");
+        assert_pid_gone_within_200ms(pid2).await;
+
+        // 3. Future abort (Drop)
+        let pidfile3 = tmp.path().join("abort.pid");
+        let script3 = format!("sleep 30 & echo $! > '{}'; wait", pidfile3.display());
+        let req3 = sh(&script3);
+        let handle3 =
+            tokio::spawn(async move { ProcessAgent::new().execute(req3, CancelToken::new()).await });
+        let pid3 = wait_for_pidfile(&pidfile3).await;
+        handle3.abort();
+        let _ = handle3.await;
+        assert_pid_gone_within_200ms(pid3).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn already_exited_child_returns_non_zero_exit_without_esrch_panic() {
+        let err = ProcessAgent::new()
+            .execute(sh("exit 2"), CancelToken::new())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AgentError::NonZeroExit { code: 2, .. }),
+            "got {err:?}"
+        );
+    }
 }
