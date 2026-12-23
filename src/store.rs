@@ -287,6 +287,7 @@ mod tests {
             duration_ms: None,
             tasks,
             task_order: vec!["a".into()],
+            vars: BTreeMap::new(),
         }
     }
 

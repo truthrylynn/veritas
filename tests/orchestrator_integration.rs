@@ -724,6 +724,11 @@ async fn resume_edge_cases_overrides_allow_failure_pending_and_errors() {
         .await
         .unwrap_err();
     assert_eq!(err.exit_code(), 2);
+    let msg = err.to_string();
+    assert!(
+        msg.contains("running") && msg.contains("--force"),
+        "unexpected error message: {msg}"
+    );
 
     // Missing stdout for Succeeded task
     let mut missing_out_state = st2.clone();
@@ -907,7 +912,8 @@ async fn test_backoff_releases_permit_and_prevents_hol_blocking() {
         )
     });
     for bg_id in ["b1", "b2", "b3"] {
-        let bg_done = pos(&|e| matches!(e, RunEvent::TaskSucceeded { task_id, .. } if task_id == bg_id));
+        let bg_done =
+            pos(&|e| matches!(e, RunEvent::TaskSucceeded { task_id, .. } if task_id == bg_id));
         assert!(
             bg_done > flaky_fail_1 && bg_done < flaky_start_2,
             "expected {bg_id} to complete during flaky backoff (flaky_fail_1={flaky_fail_1}, bg_done={bg_done}, flaky_start_2={flaky_start_2})"
@@ -950,18 +956,32 @@ async fn test_backoff_reacquire_waits_for_permit_and_respects_concurrency() {
         ]
     }));
 
+    let clock = std::time::Instant::now();
     let st = h
         .orch
         .run(&wf, opts(&h), CancelToken::new(), None)
         .await
         .unwrap();
+    let elapsed_ms = clock.elapsed().as_millis();
     assert_eq!(st.status, RunStatus::Succeeded);
     assert_eq!(mock.max_concurrent_observed(), 1);
+    assert!(
+        elapsed_ms >= 250,
+        "expected total time >= 250ms while waiting for long_job, took {elapsed_ms}ms"
+    );
 
     let evs = events_of(&h, &st);
     let pos = |pred: &dyn Fn(&RunEvent) -> bool| evs.iter().position(pred).unwrap();
-    let long_done =
-        pos(&|e| matches!(e, RunEvent::TaskSucceeded { task_id, .. } if task_id == "long_job"));
+    let long_start = pos(&|e| {
+        matches!(
+            e,
+            RunEvent::TaskAttemptStarted {
+                task_id,
+                attempt: 1,
+                ..
+            } if task_id == "long_job"
+        )
+    });
     let flaky_start_2 = pos(&|e| {
         matches!(
             e,
@@ -973,8 +993,8 @@ async fn test_backoff_reacquire_waits_for_permit_and_respects_concurrency() {
         )
     });
     assert!(
-        flaky_start_2 > long_done,
-        "flaky attempt 2 ({flaky_start_2}) must wait until long_job finishes ({long_done})"
+        flaky_start_2 > long_start,
+        "flaky attempt 2 ({flaky_start_2}) must start after long_job starts ({long_start})"
     );
 }
 
@@ -1039,7 +1059,11 @@ async fn test_cancel_during_retry_backoff_and_reacquire() {
         c1.cancel();
     });
     let t0 = std::time::Instant::now();
-    let st1 = h.orch.run(&wf_sleep, opts(&h), cancel1, None).await.unwrap();
+    let st1 = h
+        .orch
+        .run(&wf_sleep, opts(&h), cancel1, None)
+        .await
+        .unwrap();
     assert!(t0.elapsed() < Duration::from_secs(2));
     assert_eq!(st1.status, RunStatus::Cancelled);
     assert_eq!(st1.tasks["flaky"].status, TaskStatus::Cancelled);
@@ -1082,20 +1106,22 @@ async fn test_cancel_during_retry_backoff_and_reacquire() {
 
 #[tokio::test]
 async fn test_resume_preserves_and_merges_cli_vars() {
-    let mock = Arc::new(MockAgent::new());
+    let mock = Arc::new(MockAgent::new().with_task_outcomes(
+        "step2",
+        vec![MockOutcome::fail(1, "fail-once"), MockOutcome::ok("ok")],
+    ));
     let h = harness(Some(mock.clone()));
     let wf = workflow(json!({
         "name": "resume-vars",
         "vars": {"a": "wf", "b": "wf"},
         "agents": {
-            "m": {"type": "mock", "output": "ok"},
-            "flaky_once": {"type": "mock", "output": "ok", "fail_times": 1}
+            "m": {"type": "mock", "output": "ok"}
         },
         "tasks": [
             {"id": "step1", "agent": "m", "prompt": "{{vars.env_name}}:{{vars.a}}:{{vars.b}}"},
             {
                 "id": "step2",
-                "agent": "flaky_once",
+                "agent": "m",
                 "depends_on": ["step1"],
                 "prompt": "{{vars.env_name}}:{{vars.a}}:{{vars.b}}:{{vars.c}}"
             }
@@ -1130,6 +1156,7 @@ async fn test_resume_preserves_and_merges_cli_vars() {
     assert_eq!(st1.status, RunStatus::Failed);
     assert_eq!(st1.tasks["step1"].status, TaskStatus::Succeeded);
     assert_eq!(st1.tasks["step2"].status, TaskStatus::Failed);
+    assert_eq!(st1.vars.get("env_name").map(String::as_str), Some("prod"));
 
     // Resume without env_name or b, overriding c=resume and adding d=resume
     let mut res_opts = veritas::ResumeOptions {
@@ -1144,6 +1171,10 @@ async fn test_resume_preserves_and_merges_cli_vars() {
         .await
         .unwrap();
     assert_eq!(st2.status, RunStatus::Succeeded);
+    assert_eq!(st2.vars.get("a").map(String::as_str), Some("wf"));
+    assert_eq!(st2.vars.get("b").map(String::as_str), Some("run"));
+    assert_eq!(st2.vars.get("c").map(String::as_str), Some("resume"));
+    assert_eq!(st2.vars.get("d").map(String::as_str), Some("resume"));
 
     let reqs = mock.recorded_requests();
     let step2_req = reqs
@@ -1156,16 +1187,23 @@ async fn test_resume_preserves_and_merges_cli_vars() {
 
 #[tokio::test]
 async fn test_resume_accumulates_duration_ms() {
-    let h = harness(None);
+    let mock = Arc::new(MockAgent::new().with_task_outcomes(
+        "b",
+        vec![
+            MockOutcome::fail(1, "fail-1").with_delay(85),
+            MockOutcome::fail(1, "fail-2").with_delay(85),
+            MockOutcome::ok("ok").with_delay(85),
+        ],
+    ));
+    let h = harness(Some(mock));
     let wf = workflow(json!({
         "name": "resume-duration",
         "agents": {
-            "slow_ok": {"type": "mock", "output": "ok", "delay_ms": 85},
-            "flaky_slow": {"type": "mock", "output": "ok", "fail_times": 2, "delay_ms": 85}
+            "slow_ok": {"type": "mock", "output": "ok", "delay_ms": 85}
         },
         "tasks": [
             {"id": "a", "agent": "slow_ok"},
-            {"id": "b", "agent": "flaky_slow", "depends_on": ["a"]}
+            {"id": "b", "agent": "slow_ok", "depends_on": ["a"]}
         ]
     }));
 
@@ -1195,10 +1233,7 @@ async fn test_resume_accumulates_duration_ms() {
         .unwrap();
     assert_eq!(st2.status, RunStatus::Failed);
     let d2 = st2.duration_ms.expect("d2");
-    assert!(
-        d2 >= d1 + 80,
-        "expected d2 ({d2}) >= d1 ({d1}) + 80"
-    );
+    assert!(d2 >= d1 + 80, "expected d2 ({d2}) >= d1 ({d1}) + 80");
 
     // Resume 2 succeeds (>= 85ms)
     let st3 = h
@@ -1216,10 +1251,7 @@ async fn test_resume_accumulates_duration_ms() {
         .unwrap();
     assert_eq!(st3.status, RunStatus::Succeeded);
     let d3 = st3.duration_ms.expect("d3");
-    assert!(
-        d3 >= d2 + 80,
-        "expected d3 ({d3}) >= d2 ({d2}) + 80"
-    );
+    assert!(d3 >= d2 + 80, "expected d3 ({d3}) >= d2 ({d2}) + 80");
 
     let evs = events_of(&h, &st3);
     let last_finished = evs
@@ -1231,4 +1263,116 @@ async fn test_resume_accumulates_duration_ms() {
         })
         .expect("RunFinished event");
     assert_eq!(last_finished, d3);
+}
+
+#[tokio::test]
+async fn test_resume_force_recovers_stale_running_run() {
+    let mock = Arc::new(MockAgent::new());
+    let h = harness(Some(mock.clone()));
+    let wf = workflow(json!({
+        "name": "force-running",
+        "agents": {"m": {"type": "mock", "output": "ok"}},
+        "tasks": [
+            {"id": "a", "agent": "m"},
+            {"id": "b", "agent": "m", "depends_on": ["a"]},
+            {"id": "c", "agent": "m", "depends_on": ["b"]}
+        ]
+    }));
+
+    // Run to completion first to get a valid base state & outputs
+    let base = h
+        .orch
+        .run(&wf, opts(&h), CancelToken::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(base.status, RunStatus::Succeeded);
+
+    // N2: Simulate crash while a=Succeeded, b=Running, c=Pending
+    let mut stale = base.clone();
+    stale.run_id = "stale-running-n2".into();
+    stale.status = RunStatus::Running;
+    stale.finished_at = None;
+    stale.duration_ms = None;
+    stale.tasks.get_mut("b").unwrap().status = TaskStatus::Running;
+    stale.tasks.get_mut("b").unwrap().finished_at = None;
+    stale.tasks.get_mut("c").unwrap().status = TaskStatus::Pending;
+    stale.tasks.get_mut("c").unwrap().finished_at = None;
+    h.store.init_run(&wf, &stale).unwrap();
+    h.store
+        .save_task_output("stale-running-n2", "a", "ok-a", "")
+        .unwrap();
+
+    let count_before = mock.recorded_requests().len();
+    let recovered = h
+        .orch
+        .resume(
+            "stale-running-n2",
+            veritas::ResumeOptions {
+                force: true,
+                base_working_dir: Some(h._tmp.path().to_path_buf()),
+                ..Default::default()
+            },
+            CancelToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(recovered.status, RunStatus::Succeeded);
+    assert!(
+        recovered
+            .tasks
+            .values()
+            .all(|t| t.status == TaskStatus::Succeeded)
+    );
+
+    // Only b and c should have been executed (a reused)
+    let new_reqs: Vec<_> = mock
+        .recorded_requests()
+        .into_iter()
+        .skip(count_before)
+        .map(|r| r.task_id)
+        .collect();
+    assert_eq!(new_reqs, vec!["b", "c"]);
+
+    let evs = events_of(&h, &recovered);
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        RunEvent::RunResumed {
+            reused_tasks: 1,
+            remaining_tasks: 2,
+            ..
+        }
+    )));
+
+    // B7: Stale Running run where duration_ms == None and all tasks already Succeeded
+    let mut all_done_stale = base;
+    all_done_stale.run_id = "stale-running-b7".into();
+    all_done_stale.status = RunStatus::Running;
+    all_done_stale.finished_at = None;
+    all_done_stale.duration_ms = None;
+    h.store.init_run(&wf, &all_done_stale).unwrap();
+    for id in ["a", "b", "c"] {
+        h.store
+            .save_task_output("stale-running-b7", id, "ok", "")
+            .unwrap();
+    }
+    let count_before_b7 = mock.recorded_requests().len();
+    let recovered_b7 = h
+        .orch
+        .resume(
+            "stale-running-b7",
+            veritas::ResumeOptions {
+                force: true,
+                base_working_dir: Some(h._tmp.path().to_path_buf()),
+                ..Default::default()
+            },
+            CancelToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(recovered_b7.status, RunStatus::Succeeded);
+    assert!(recovered_b7.finished_at.is_some());
+    assert!(recovered_b7.duration_ms.is_some());
+    assert_eq!(mock.recorded_requests().len(), count_before_b7);
 }

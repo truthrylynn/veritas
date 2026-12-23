@@ -382,6 +382,8 @@ pub struct RunState {
     pub duration_ms: Option<u64>,
     pub tasks: BTreeMap<TaskId, TaskState>,
     pub task_order: Vec<TaskId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<String, String>,
 }
 
 impl RunState {
@@ -533,6 +535,7 @@ mod tests {
             duration_ms: None,
             tasks,
             task_order: vec!["a".into()],
+            vars: BTreeMap::from([("env".into(), "prod".into())]),
         };
         let json = serde_json::to_string(&st).unwrap();
         assert!(json.contains("\"status\":\"running\""));
@@ -540,6 +543,26 @@ mod tests {
         assert_eq!(back.run_id, st.run_id);
         assert_eq!(back.tasks["a"].status, TaskStatus::Succeeded);
         assert_eq!(back.count_status(TaskStatus::Succeeded), 1);
+        assert_eq!(back.vars.get("env").map(String::as_str), Some("prod"));
+    }
+
+    #[test]
+    fn run_state_deserializes_without_vars_field() {
+        let json = r#"{
+            "run_id": "20261224-000000-deadbeef",
+            "workflow_name": "legacy",
+            "workflow_path": null,
+            "status": "failed",
+            "concurrency": 1,
+            "fail_fast": false,
+            "started_at": "2026-12-24T00:00:00Z",
+            "finished_at": "2026-12-24T00:00:01Z",
+            "duration_ms": 1000,
+            "tasks": {},
+            "task_order": []
+        }"#;
+        let st: RunState = serde_json::from_str(json).unwrap();
+        assert!(st.vars.is_empty());
     }
 
     #[test]
