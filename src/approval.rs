@@ -4,11 +4,12 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::artifact::sha256_hex;
+use crate::artifact::{ArtifactRef, sha256_hex};
 use crate::error::{StoreError, ValidationError, VeritasError};
 use crate::model::{RunId, TaskId, TaskKind, Workflow, WorkflowFormat};
 
@@ -97,12 +98,32 @@ pub fn apply_authority_policy(
                     task.id
                 ))),
                 Some(rule) => {
-                    if rule.mode == ApprovalMode::AutoApprove {
+                    task.approval_timeout_secs = rule.timeout_secs;
+                    task.approval_risk_level = rule.risk_level.clone();
+                    // Dynamic Tier Escalation: if estimated cost exceeds rule cap, force human approval.
+                    let cost_exceeded = matches!(
+                        (task.estimated_cost_usd, rule.max_estimated_cost_usd),
+                        (Some(est), Some(max_cap)) if est > max_cap
+                    );
+                    if rule.mode == ApprovalMode::AutoApprove && !cost_exceeded {
                         task.auto_approve = true;
                     } else {
+                        task.auto_approve = false;
                         task.approval_quorum = Some(rule.quorum.max(1));
                         if task.approver_groups.is_empty() {
                             task.approver_groups = rule.approver_groups.clone();
+                        }
+                    }
+                    // Resolve approver_groups against workflow.human_groups for RBAC.
+                    for grp_ref in &task.approver_groups {
+                        if let Some(gid) = grp_ref.strip_prefix("human:")
+                            && let Some(members) = compiled.human_groups.get(gid)
+                        {
+                            for m in members {
+                                if !task.allowed_approvers.contains(m) {
+                                    task.allowed_approvers.push(m.clone());
+                                }
+                            }
                         }
                     }
                 }
@@ -124,6 +145,7 @@ pub enum ApprovalStatus {
     Pending,
     Approved,
     Rejected,
+    Expired,
 }
 
 impl ApprovalStatus {
@@ -132,6 +154,7 @@ impl ApprovalStatus {
             ApprovalStatus::Pending => "pending",
             ApprovalStatus::Approved => "approved",
             ApprovalStatus::Rejected => "rejected",
+            ApprovalStatus::Expired => "expired",
         }
     }
 }
@@ -171,10 +194,23 @@ pub struct ApprovalRecord {
     pub summary: String,
     #[serde(default)]
     pub approver_groups: Vec<String>,
+    #[serde(default)]
+    pub allowed_approvers: Vec<String>,
+    #[serde(default)]
+    pub requester: Option<String>,
+    #[serde(default)]
+    pub risk_level: Option<String>,
     pub required_quorum: u32,
     pub status: ApprovalStatus,
     /// SHA-256 hash of the canonical audit packet (TOCTOU integrity binding).
     pub packet_hash: String,
+    /// Snapshot of upstream artifact SHA-256 hashes at gate creation time for resume-time TOCTOU check.
+    #[serde(default)]
+    pub artifact_hashes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub version: u64,
     #[serde(default)]
     pub decisions: Vec<SignerDecision>,
     pub created_at: DateTime<Utc>,
@@ -200,13 +236,65 @@ impl ApprovalRecord {
             policy_id,
             summary,
             approver_groups,
+            allowed_approvers: Vec::new(),
+            requester: None,
+            risk_level: None,
             required_quorum: required_quorum.max(1),
             status: ApprovalStatus::Pending,
             packet_hash,
+            artifact_hashes: BTreeMap::new(),
+            expires_at: None,
+            version: 0,
             decisions: Vec::new(),
             created_at: now,
             updated_at: now,
         }
+    }
+
+    /// Stage 1 TOCTOU check: verify caller-supplied packet hash prefix (>= 8 chars) or full hash.
+    pub fn verify_packet_hash(&self, supplied: &str) -> Result<(), ValidationError> {
+        let s = supplied.trim();
+        if s.len() < 8 || !self.packet_hash.starts_with(s) {
+            return Err(ValidationError::InvalidPolicy(format!(
+                "TOCTOU packet_hash mismatch on gate '{}': supplied '{}' does not match expected prefix '{}'",
+                self.gate_id,
+                s,
+                &self.packet_hash[..12.min(self.packet_hash.len())]
+            )));
+        }
+        Ok(())
+    }
+
+    /// Stage 2 TOCTOU check: verify upstream artifact SHA-256 hashes have not changed before resume.
+    pub fn verify_artifacts(
+        &self,
+        live_artifacts: &BTreeMap<String, ArtifactRef>,
+    ) -> Result<(), ValidationError> {
+        for (name, expected_sha) in &self.artifact_hashes {
+            match live_artifacts.get(name) {
+                None => {
+                    return Err(ValidationError::InvalidPolicy(format!(
+                        "TOCTOU violation on gate '{}': artifact '{name}' is missing before resume",
+                        self.gate_id
+                    )));
+                }
+                Some(live) if live.sha256 != *expected_sha => {
+                    return Err(ValidationError::InvalidPolicy(format!(
+                        "TOCTOU violation on gate '{}': artifact '{name}' sha256 changed ({} -> {})",
+                        self.gate_id,
+                        &expected_sha[..12.min(expected_sha.len())],
+                        &live.sha256[..12.min(live.sha256.len())]
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub fn is_expired(&self, now: DateTime<Utc>) -> bool {
+        self.status == ApprovalStatus::Pending
+            && self.expires_at.is_some_and(|deadline| now > deadline)
     }
 
     pub fn apply_decision(
@@ -215,6 +303,25 @@ impl ApprovalRecord {
         decision: ApprovalDecisionKind,
         comment: Option<String>,
     ) -> Result<bool, ValidationError> {
+        self.apply_decision_checked(actor, decision, comment, None)
+    }
+
+    pub fn apply_decision_checked(
+        &mut self,
+        actor: &str,
+        decision: ApprovalDecisionKind,
+        comment: Option<String>,
+        expected_packet_hash: Option<&str>,
+    ) -> Result<bool, ValidationError> {
+        let now = Utc::now();
+        if self.is_expired(now) {
+            self.status = ApprovalStatus::Expired;
+            self.updated_at = now;
+            return Err(ValidationError::InvalidPolicy(format!(
+                "approval gate '{}' has expired past its SLA deadline",
+                self.gate_id
+            )));
+        }
         if self.status != ApprovalStatus::Pending {
             return Err(ValidationError::InvalidPolicy(format!(
                 "approval gate '{}' is already '{}'",
@@ -227,19 +334,39 @@ impl ApprovalRecord {
                 "approver actor (--by) must not be empty".into(),
             ));
         }
+        // RBAC check when allowed_approvers is populated from CompanySpec.
+        if !self.allowed_approvers.is_empty() && !self.allowed_approvers.iter().any(|a| a == actor)
+        {
+            return Err(ValidationError::InvalidPolicy(format!(
+                "RBAC denied: actor '{actor}' is not authorized to decide gate '{}' (allowed: [{}])",
+                self.gate_id,
+                self.allowed_approvers.join(", ")
+            )));
+        }
+        // Segregation of Duties (SoD): requester cannot self-approve.
+        if decision == ApprovalDecisionKind::Approved && self.requester.as_deref() == Some(actor) {
+            return Err(ValidationError::InvalidPolicy(format!(
+                "SoD violation: requester '{actor}' cannot self-approve gate '{}'",
+                self.gate_id
+            )));
+        }
+        // Stage 1 TOCTOU verification when packet_hash is provided.
+        if let Some(h) = expected_packet_hash {
+            self.verify_packet_hash(h)?;
+        }
         if self.decisions.iter().any(|d| d.actor == actor) {
             return Err(ValidationError::InvalidPolicy(format!(
                 "actor '{actor}' already recorded a decision on gate '{}'",
                 self.gate_id
             )));
         }
-        let now = Utc::now();
         self.decisions.push(SignerDecision {
             actor: actor.to_string(),
             decision,
             comment,
             decided_at: now,
         });
+        self.version += 1;
         self.updated_at = now;
 
         match decision {
@@ -261,6 +388,16 @@ impl ApprovalRecord {
                 }
             }
         }
+    }
+}
+
+struct LockFileGuard {
+    path: PathBuf,
+}
+
+impl Drop for LockFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -300,9 +437,69 @@ impl ApprovalStore {
     }
 
     pub fn save(&self, record: &ApprovalRecord) -> Result<PathBuf, StoreError> {
+        self.save_internal(record, None)
+    }
+
+    /// Save with optimistic Compare-And-Swap version check under an atomic file lock.
+    pub fn save_cas(
+        &self,
+        record: &ApprovalRecord,
+        expected_version: u64,
+    ) -> Result<PathBuf, StoreError> {
+        self.save_internal(record, Some(expected_version))
+    }
+
+    fn acquire_lock(&self, run_id: &str, gate_id: &str) -> Result<LockFileGuard, StoreError> {
+        let dir = self.approvals_dir(run_id);
+        fs::create_dir_all(&dir).map_err(io_err(&dir))?;
+        let lock_path = dir.join(format!("{gate_id}.lock"));
+        for _ in 0..40 {
+            match fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&lock_path)
+            {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "{}", std::process::id());
+                    return Ok(LockFileGuard { path: lock_path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(io_err(&lock_path)(e)),
+            }
+        }
+        Err(io_err(&lock_path)(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "timed out waiting for approval lock",
+        )))
+    }
+
+    fn save_internal(
+        &self,
+        record: &ApprovalRecord,
+        expected_version: Option<u64>,
+    ) -> Result<PathBuf, StoreError> {
+        let _guard = self.acquire_lock(&record.run_id, &record.gate_id)?;
         let dir = self.approvals_dir(&record.run_id);
         fs::create_dir_all(&dir).map_err(io_err(&dir))?;
         let path = self.record_path(&record.run_id, &record.gate_id);
+        if let Some(exp) = expected_version
+            && path.exists()
+        {
+            let bytes = fs::read(&path).map_err(io_err(&path))?;
+            let current: ApprovalRecord =
+                serde_json::from_slice(&bytes).map_err(serde_err(&path))?;
+            if current.version != exp {
+                return Err(io_err(&path)(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "concurrent approval modification detected on '{}' (expected v{exp}, found v{})",
+                        record.gate_id, current.version
+                    ),
+                )));
+            }
+        }
         let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
         let json = serde_json::to_vec_pretty(record).map_err(serde_err(&path))?;
         {

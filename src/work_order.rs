@@ -129,6 +129,33 @@ impl WorkOrderStore {
         out.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         Ok(out)
     }
+
+    /// Synchronize any WorkOrders linked to `run_id` when a run changes status (e.g. via `resume`).
+    pub fn sync_from_run(
+        &self,
+        run_id: &str,
+        run_status: crate::model::RunStatus,
+    ) -> Result<usize, StoreError> {
+        let mut updated = 0usize;
+        for mut wo in self.list()? {
+            if wo.run_id.as_deref() == Some(run_id) {
+                wo.status = match run_status {
+                    crate::model::RunStatus::Succeeded => WorkOrderStatus::Completed,
+                    crate::model::RunStatus::WaitingApproval => WorkOrderStatus::WaitingApproval,
+                    crate::model::RunStatus::Failed | crate::model::RunStatus::Cancelled => {
+                        WorkOrderStatus::Failed
+                    }
+                    crate::model::RunStatus::Pending | crate::model::RunStatus::Running => {
+                        WorkOrderStatus::InProgress
+                    }
+                };
+                wo.updated_at = Utc::now();
+                self.save(&wo)?;
+                updated += 1;
+            }
+        }
+        Ok(updated)
+    }
 }
 
 #[cfg(test)]

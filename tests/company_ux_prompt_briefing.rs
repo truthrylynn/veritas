@@ -60,7 +60,8 @@ async fn end_to_end_bootstrap_prompt_coach_and_executive_briefing() {
         }
         .with_role("role-planner", planner),
     );
-    assert!(refined.after_score >= 90);
+    assert!(refined.contract_coverage_score >= 90);
+    assert!(refined.user_explicit_score < refined.contract_coverage_score);
     assert!(
         refined
             .structured_prompt
