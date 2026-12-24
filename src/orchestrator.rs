@@ -10,6 +10,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinSet;
 
 use crate::agent::{AgentRegistry, AgentRequest, AgentResponse, detect_json};
+use crate::artifact::{ArtifactRef, ArtifactStore};
 use crate::cancel::CancelToken;
 use crate::dag::{ExecutionPlan, resolve_agent_name, validate_and_plan};
 use crate::error::{AgentError, TemplateError, ValidationError, VeritasError};
@@ -312,12 +313,14 @@ struct Engine {
     base_dir: PathBuf,
     registry: Arc<AgentRegistry>,
     store: Arc<RunStore>,
+    artifact_store: ArtifactStore,
     bus: Arc<EventBus>,
     plan: ExecutionPlan,
     state: RunState,
     remaining: HashMap<TaskId, usize>,
     ready: VecDeque<TaskId>,
     outputs: HashMap<TaskId, TaskOutput>,
+    artifacts: BTreeMap<String, ArtifactRef>,
     running_ids: HashMap<tokio::task::Id, TaskId>,
     cancelling: bool,
     fail_fast_reason: Option<String>,
@@ -420,6 +423,7 @@ impl Engine {
             task_id: id,
             vars: &self.vars,
             upstream: &upstream,
+            artifacts: &self.artifacts,
         };
         let render = |s: &String| render_template(s, &ctx);
 
@@ -597,12 +601,19 @@ impl Engine {
                 self.outputs.insert(
                     id.clone(),
                     TaskOutput {
-                        output: resp.output,
+                        output: resp.output.clone(),
                         stderr: resp.stderr,
                         json_output: resp.json_output,
                         exit_code: resp.exit_code,
                     },
                 );
+                let produces = self.plan.task_map[&id].produces.clone();
+                for art_spec in &produces {
+                    let art_ref =
+                        self.artifact_store
+                            .put(&run_id, &id, art_spec, resp.output.as_bytes())?;
+                    self.artifacts.insert(art_spec.name.clone(), art_ref);
+                }
                 self.release_dependents(&id)?;
             }
             TaskOutcome::Failed {
@@ -968,18 +979,23 @@ impl Orchestrator {
         let reused_tasks = succeeded_set.len();
         let remaining_tasks = total_tasks.saturating_sub(reused_tasks);
 
+        let artifact_store = ArtifactStore::new(self.store.root_dir());
+        let artifacts = artifact_store.load_run_index(&run_id)?;
+
         let eng = Engine {
             workflow,
             vars,
             base_dir,
             registry: self.registry.clone(),
             store: self.store.clone(),
+            artifact_store,
             bus: Arc::new(bus),
             plan,
             state,
             remaining,
             ready: VecDeque::new(),
             outputs,
+            artifacts,
             running_ids: HashMap::new(),
             cancelling: false,
             fail_fast_reason: None,
@@ -1054,18 +1070,21 @@ impl Orchestrator {
             .iter()
             .map(|(k, v)| (k.clone(), v.len()))
             .collect();
+        let artifact_store = ArtifactStore::new(self.store.root_dir());
         let mut eng = Engine {
             workflow: workflow.clone(),
             vars,
             base_dir: options.base_working_dir.clone(),
             registry: self.registry.clone(),
             store: self.store.clone(),
+            artifact_store,
             bus: Arc::new(bus),
             plan,
             state,
             remaining,
             ready: VecDeque::new(),
             outputs: HashMap::new(),
+            artifacts: BTreeMap::new(),
             running_ids: HashMap::new(),
             cancelling: false,
             fail_fast_reason: None,

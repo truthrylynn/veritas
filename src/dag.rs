@@ -87,7 +87,7 @@ pub fn validate_and_plan(
 ) -> Result<ExecutionPlan, ValidationError> {
     let mut errs: Vec<ValidationError> = Vec::new();
 
-    if workflow.version != "1" {
+    if workflow.version != "1" && workflow.version != "2" {
         errs.push(ValidationError::UnsupportedVersion(
             workflow.version.clone(),
         ));
@@ -220,6 +220,22 @@ pub fn validate_and_plan(
         }
 
         // Static template validation.
+        let mut artifact_producers: HashMap<&str, &TaskId> = HashMap::new();
+        for id in &order_ids {
+            let t = &task_map[id];
+            for art in &t.produces {
+                if art.name.trim().is_empty() {
+                    errs.push(ValidationError::InvalidWorkflow(format!(
+                        "task '{id}' declares an artifact with empty name"
+                    )));
+                } else if artifact_producers.insert(art.name.as_str(), id).is_some() {
+                    errs.push(ValidationError::DuplicateArtifactName {
+                        task_id: id.clone(),
+                        name: art.name.clone(),
+                    });
+                }
+            }
+        }
         let mut known_vars: HashSet<&str> = workflow.vars.keys().map(String::as_str).collect();
         known_vars.extend(cli_vars.keys().map(String::as_str));
         for id in &order_ids {
@@ -314,6 +330,22 @@ pub fn validate_and_plan(
                                     field: field.clone(),
                                     source: crate::error::TemplateError::MissingVariable(v),
                                 });
+                            }
+                        }
+                        for art_name in refs.artifacts {
+                            match artifact_producers.get(art_name.as_str()) {
+                                None => errs.push(ValidationError::UnknownArtifactRef {
+                                    task_id: id.clone(),
+                                    artifact: art_name,
+                                }),
+                                Some(producer) if !ancestors[id].contains(*producer) => {
+                                    errs.push(ValidationError::NonAncestorArtifactRef {
+                                        task_id: id.clone(),
+                                        artifact: art_name,
+                                        producer: (*producer).clone(),
+                                    });
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -515,7 +547,7 @@ mod tests {
     fn numeric_and_policy_limits() {
         let mut w = wf(json!([{"id":"a","timeout_secs":0}]));
         w.defaults.concurrency = 0;
-        w.version = "2".into();
+        w.version = "99".into();
         w.defaults.retry.max_attempts = 0;
         w.defaults.retry.backoff_multiplier = 0.5;
         let e = validate_and_plan(&w, &BTreeMap::new()).unwrap_err();

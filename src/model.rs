@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::artifact::ArtifactSpec;
 use crate::error::{ValidationError, VeritasError};
+use crate::org::RaciBinding;
 
 pub type RunId = String;
 pub type TaskId = String;
@@ -86,6 +88,8 @@ pub struct Workflow {
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_department: Option<String>,
     #[serde(default)]
     pub defaults: WorkflowDefaults,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -289,6 +293,12 @@ pub struct TaskSpec {
     pub description: Option<String>,
     #[serde(default)]
     pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raci: Option<RaciBinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub produces: Vec<ArtifactSpec>,
     #[serde(default)]
     pub depends_on: Vec<TaskId>,
     #[serde(default)]

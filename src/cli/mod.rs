@@ -11,11 +11,13 @@ use clap::{Parser, Subcommand, ValueEnum};
 use tokio::sync::mpsc;
 
 use crate::agent::AgentRegistry;
+use crate::artifact::ArtifactStore;
 use crate::cancel::CancelToken;
 use crate::dag::{resolve_agent_name, validate_and_plan};
 use crate::error::{ValidationError, VeritasError};
 use crate::model::{RunStatus, Workflow};
 use crate::orchestrator::{Orchestrator, ResumeOptions, RunOptions};
+use crate::org::{CompanySpec, compile_workflow_with_org, validate_company};
 use crate::store::RunStore;
 
 #[derive(Debug, Parser)]
@@ -56,12 +58,16 @@ pub enum Command {
     /// Validate a workflow definition
     Validate {
         workflow: PathBuf,
+        #[arg(long)]
+        org: Option<PathBuf>,
         #[arg(long = "var", value_parser = parse_kv)]
         vars: Vec<(String, String)>,
     },
     /// Execute a workflow
     Run {
         workflow: PathBuf,
+        #[arg(long)]
+        org: Option<PathBuf>,
         #[arg(short, long)]
         concurrency: Option<usize>,
         #[arg(long)]
@@ -100,6 +106,22 @@ pub enum Command {
         #[arg(long, value_enum)]
         status: Option<StatusArg>,
     },
+    /// Org-as-Code company specification commands
+    Org {
+        #[command(subcommand)]
+        command: OrgCommand,
+    },
+    /// List content-addressed artifacts produced by a run
+    Artifacts {
+        /// Run id, unique prefix, or `latest`
+        run_id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum OrgCommand {
+    /// Validate a company.yaml / .toml / .json specification
+    Validate { company: PathBuf },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -130,8 +152,14 @@ fn parse_kv(s: &str) -> Result<(String, String), String> {
     }
 }
 
-fn load_workflow(path: &Path) -> Result<Workflow, VeritasError> {
-    Workflow::from_path(path)
+fn load_workflow(path: &Path, org: Option<&Path>) -> Result<Workflow, VeritasError> {
+    let wf = Workflow::from_path(path)?;
+    if let Some(org_path) = org {
+        let company = CompanySpec::from_path(org_path)?;
+        Ok(compile_workflow_with_org(&wf, &company)?)
+    } else {
+        Ok(wf)
+    }
 }
 
 fn print_json(v: &serde_json::Value) {
@@ -165,9 +193,13 @@ pub async fn execute(cli: Cli) -> Result<u8, VeritasError> {
             }
             Ok(0)
         }
-        Command::Validate { workflow, vars } => {
+        Command::Validate {
+            workflow,
+            org,
+            vars,
+        } => {
             let vars: BTreeMap<String, String> = vars.into_iter().collect();
-            let result = load_workflow(&workflow).and_then(|wf| {
+            let result = load_workflow(&workflow, org.as_deref()).and_then(|wf| {
                 let plan = validate_and_plan(&wf, &vars)?;
                 Ok((wf, plan))
             });
@@ -196,13 +228,14 @@ pub async fn execute(cli: Cli) -> Result<u8, VeritasError> {
         }
         Command::Run {
             workflow: path,
+            org,
             concurrency,
             dry_run,
             fail_fast,
             vars,
             run_id,
         } => {
-            let wf = load_workflow(&path)?;
+            let wf = load_workflow(&path, org.as_deref())?;
             let vars: BTreeMap<String, String> = vars.into_iter().collect();
             let plan = validate_and_plan(&wf, &vars)?;
             let eff_concurrency = concurrency.unwrap_or(wf.defaults.concurrency);
@@ -358,6 +391,66 @@ pub async fn execute(cli: Cli) -> Result<u8, VeritasError> {
                 println!("No runs found.");
             } else {
                 print!("{}", output::format_list(&runs));
+            }
+            Ok(0)
+        }
+        Command::Org { command } => match command {
+            OrgCommand::Validate { company } => {
+                let result = CompanySpec::from_path(&company).and_then(|c| {
+                    let summary = validate_company(&c)?;
+                    Ok(summary)
+                });
+                match result {
+                    Ok(summary) => {
+                        if cli.json {
+                            print_json(&serde_json::json!({
+                                "valid": true,
+                                "summary": summary,
+                            }));
+                        } else {
+                            println!(
+                                "Org '{}' ({}) is valid: {} department(s), {} team(s), {} role(s), {} human group(s)",
+                                summary.company_name,
+                                summary.company_id,
+                                summary.department_count,
+                                summary.team_count,
+                                summary.role_count,
+                                summary.human_group_count
+                            );
+                        }
+                        Ok(0)
+                    }
+                    Err(e) => {
+                        if cli.json && matches!(e, VeritasError::Validation(_)) {
+                            print_json(
+                                &serde_json::json!({"valid": false, "error": e.to_string()}),
+                            );
+                        }
+                        Err(e)
+                    }
+                }
+            }
+        },
+        Command::Artifacts { run_id } => {
+            let resolved = store.resolve_run_id(&run_id)?;
+            let artifacts = ArtifactStore::new(store.root_dir()).load_run_index(&resolved)?;
+            if cli.json {
+                print_json(&serde_json::json!({
+                    "run_id": resolved,
+                    "artifacts": artifacts,
+                }));
+            } else if artifacts.is_empty() {
+                println!("No artifacts found for run '{resolved}'.");
+            } else {
+                for (name, a) in &artifacts {
+                    println!(
+                        "{name}\ttask={}\tsize={}B\tsha256={}\tpath={}",
+                        a.task_id,
+                        a.size_bytes,
+                        &a.sha256[..12],
+                        a.blob_path.display()
+                    );
+                }
             }
             Ok(0)
         }
