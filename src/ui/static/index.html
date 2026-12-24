@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="ko" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="veritas-token" content="{{VERITAS_TOKEN}}" />
+  <title>Veritas — Company OS Control Plane</title>
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar" aria-label="Primary Navigation">
+      <div class="brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span class="brand-name">Veritas</span>
+        <span class="brand-tag">OS</span>
+      </div>
+      <nav class="nav" id="nav-list">
+        <button type="button" class="nav-item active" data-view="overview">
+          <span class="nav-label">Overview</span>
+        </button>
+        <button type="button" class="nav-item" data-view="approvals">
+          <span class="nav-label">Approvals</span>
+          <span class="nav-badge hidden" id="nav-approval-badge">0</span>
+        </button>
+        <button type="button" class="nav-item" data-view="runs">
+          <span class="nav-label">Runs &amp; DAG</span>
+        </button>
+        <button type="button" class="nav-item" data-view="prompt">
+          <span class="nav-label">Prompt Coach</span>
+        </button>
+        <button type="button" class="nav-item" data-view="org">
+          <span class="nav-label">Org &amp; Setup</span>
+        </button>
+      </nav>
+      <div class="sidebar-footer">
+        <button type="button" class="btn-ghost" id="btn-theme">Light Mode</button>
+        <button type="button" class="btn-ghost" id="btn-refresh">Refresh</button>
+      </div>
+    </aside>
+
+    <div class="workspace">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 class="view-title" id="view-title">Executive Overview</h1>
+          <span class="topbar-meta" id="state-dir-label">.veritas</span>
+        </div>
+        <div class="topbar-right">
+          <span class="pill pill-ok" id="health-pill">Connected</span>
+        </div>
+      </header>
+
+      <div class="banner hidden" id="global-banner" role="alert"></div>
+
+      <main class="content">
+        <section class="view active" id="view-overview">
+          <div class="kpi-grid" id="overview-kpis"></div>
+          <div class="split-grid">
+            <div class="panel">
+              <div class="panel-head">
+                <h2>Pending Approvals</h2>
+                <span class="muted" id="overview-approvals-count">0 waiting</span>
+              </div>
+              <div id="overview-approvals-list" class="stack"></div>
+            </div>
+            <div class="panel">
+              <div class="panel-head">
+                <h2>Recent Runs</h2>
+                <span class="muted" id="overview-runs-count">0 runs</span>
+              </div>
+              <div id="overview-runs-list" class="stack"></div>
+            </div>
+          </div>
+        </section>
+
+        <section class="view" id="view-approvals">
+          <div class="panel">
+            <div class="panel-head">
+              <h2>3-Tier CFF Approval Inbox</h2>
+              <span class="muted">TOCTOU SHA-256 bound · RBAC &amp; SoD enforced</span>
+            </div>
+            <div id="approvals-inbox" class="stack"></div>
+          </div>
+        </section>
+
+        <section class="view" id="view-runs">
+          <div class="split-grid runs-layout">
+            <div class="panel">
+              <div class="panel-head">
+                <h2>Execution Runs</h2>
+              </div>
+              <div id="runs-list" class="stack"></div>
+            </div>
+            <div class="panel">
+              <div class="panel-head">
+                <h2 id="run-detail-title">Select a Run</h2>
+                <button type="button" class="btn-primary hidden" id="btn-resume-run">Resume Run</button>
+              </div>
+              <div id="run-dag-canvas" class="dag-box"></div>
+              <div id="run-detail-body" class="stack"></div>
+            </div>
+          </div>
+        </section>
+
+        <section class="view" id="view-prompt">
+          <div class="split-grid">
+            <div class="panel">
+              <div class="panel-head">
+                <h2>1-Turn Prompt Coach Studio</h2>
+                <span class="muted">6-Dimension Rubric · Zero-Cost L1</span>
+              </div>
+              <label class="field-label" for="prompt-input">Raw Task Request</label>
+              <textarea id="prompt-input" class="textarea" rows="5" placeholder="예: src/briefing.rs에 부서별 비용 요약 표를 추가하고 cargo test로 검증해줘"></textarea>
+              <div class="row-actions">
+                <button type="button" class="btn-secondary" id="btn-analyze-prompt">Analyze (6-Dim)</button>
+                <button type="button" class="btn-primary" id="btn-compile-prompt">Compile Contract</button>
+              </div>
+              <div id="prompt-questions" class="stack"></div>
+            </div>
+            <div class="panel">
+              <div class="panel-head">
+                <h2>Quality Score &amp; Compiled Contract</h2>
+                <span class="pill" id="prompt-score-pill">-</span>
+              </div>
+              <div id="prompt-rubric" class="stack"></div>
+              <pre id="prompt-compiled-out" class="code-box hidden"></pre>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-head">
+              <h2>WorkOrders</h2>
+              <span class="muted" id="wo-count">0 tickets</span>
+            </div>
+            <div id="work-orders-list" class="stack"></div>
+          </div>
+        </section>
+
+        <section class="view" id="view-org">
+          <div class="split-grid">
+            <div class="panel">
+              <div class="panel-head">
+                <h2>Company Bootstrap Wizard</h2>
+                <span class="muted">Day-0 Validated Bundle</span>
+              </div>
+              <div class="form-stack">
+                <label class="field-label" for="boot-dir">Target Directory</label>
+                <input id="boot-dir" class="input" type="text" value="./veritas-company" />
+                <label class="field-label" for="boot-name">Company Name</label>
+                <input id="boot-name" class="input" type="text" value="Veritas Ops" />
+                <label class="field-label" for="boot-preset">Preset</label>
+                <select id="boot-preset" class="input">
+                  <option value="startup">startup (Lean / Single-Agent First)</option>
+                  <option value="ops-team" selected>ops-team (Veritas Ops Command)</option>
+                  <option value="engineering">engineering (Platform Engineering)</option>
+                </select>
+                <button type="button" class="btn-primary" id="btn-bootstrap">Bootstrap Company</button>
+              </div>
+              <pre id="boot-result" class="code-box hidden"></pre>
+            </div>
+            <div class="panel">
+              <div class="panel-head">
+                <h2>FinOps &amp; Role Scorecards</h2>
+              </div>
+              <div id="governance-summary" class="stack"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>

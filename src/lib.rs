@@ -19,6 +19,7 @@ pub mod org;
 pub mod prompt_coach;
 pub mod store;
 pub mod template;
+pub mod ui;
 pub mod work_order;
 
 pub use agent::{
@@ -55,4 +56,7 @@ pub use prompt_coach::{
     analyze_prompt, compile_prompt, format_prompt_analysis, lint_workflow_prompts,
 };
 pub use store::RunStore;
+pub use ui::{
+    HttpRequest, HttpResponse, UiConfig, UiState, handle_http_request, validate_loopback_host,
+};
 pub use work_order::{WorkOrder, WorkOrderStatus, WorkOrderStore};
