@@ -3,6 +3,8 @@
 pub mod agent;
 pub mod approval;
 pub mod artifact;
+pub mod bootstrap;
+pub mod briefing;
 pub mod budget;
 pub mod cancel;
 pub mod cli;
@@ -14,6 +16,7 @@ pub mod model;
 pub mod okr;
 pub mod orchestrator;
 pub mod org;
+pub mod prompt_coach;
 pub mod store;
 pub mod template;
 pub mod work_order;
@@ -26,6 +29,11 @@ pub use approval::{
     ApprovalStore, AuthorityPolicySpec, SignerDecision, apply_authority_policy,
 };
 pub use artifact::{ArtifactRef, ArtifactSpec, ArtifactStore, sha256_hex};
+pub use bootstrap::{BootstrapResult, CompanyPreset, bootstrap_company, render_org_chart};
+pub use briefing::{
+    ApprovalDossierItem, BriefingFormat, RunBriefing, TaskProgressItem, build_run_briefing,
+    collect_pending_approvals, format_pending_approvals, format_run_briefing,
+};
 pub use budget::{
     BudgetCheckOutcome, BudgetLedger, BudgetPolicySpec, CostEntry, DepartmentBudgetCap,
     DepartmentSpendSummary,
@@ -41,5 +49,10 @@ pub use okr::{
 };
 pub use orchestrator::{Orchestrator, ResumeOptions, RunOptions};
 pub use org::{CompanySpec, OrgSummary, RaciBinding, compile_workflow_with_org, validate_company};
+pub use prompt_coach::{
+    ClarifyingQuestion, CompiledPrompt, DimensionScore, MAX_CLARIFYING_QUESTIONS, PromptAnalysis,
+    PromptDimension, PromptRefinementInput, TaskPromptLint, WorkflowPromptLintReport,
+    analyze_prompt, compile_prompt, format_prompt_analysis, lint_workflow_prompts,
+};
 pub use store::RunStore;
 pub use work_order::{WorkOrder, WorkOrderStatus, WorkOrderStore};
