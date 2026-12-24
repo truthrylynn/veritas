@@ -1,6 +1,7 @@
 //! `veritas` — lightweight agent orchestration library and CLI.
 
 pub mod agent;
+pub mod artifact;
 pub mod cancel;
 pub mod cli;
 pub mod dag;
@@ -8,15 +9,18 @@ pub mod error;
 pub mod event;
 pub mod model;
 pub mod orchestrator;
+pub mod org;
 pub mod store;
 pub mod template;
 
 pub use agent::{
     AgentRegistry, AgentRequest, AgentResponse, AgentRunner, HttpLlmAgent, SubprocessJsonRpcAgent,
 };
+pub use artifact::{ArtifactRef, ArtifactSpec, ArtifactStore, sha256_hex};
 pub use cancel::CancelToken;
 pub use error::{AgentError, StoreError, TemplateError, ValidationError, VeritasError};
 pub use event::{EventBus, EventEnvelope, EventSink, RunEvent};
 pub use model::*;
 pub use orchestrator::{Orchestrator, ResumeOptions, RunOptions};
+pub use org::{CompanySpec, OrgSummary, RaciBinding, compile_workflow_with_org, validate_company};
 pub use store::RunStore;

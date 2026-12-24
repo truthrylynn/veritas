@@ -1,0 +1,34 @@
+version: "2"
+name: "sop-feature-delivery"
+description: "Veritas Ops Org-as-Code & Artifact handoff example"
+owner_department: "dept-engineering"
+
+tasks:
+  - id: "draft_rfc"
+    role: "role-architect"
+    raci:
+      responsible: ["role:role-architect"]
+      accountable: "human:eng-leads"
+      informed: ["role:role-engineer"]
+    produces:
+      - name: "rfc_doc"
+        media_type: "application/json"
+
+  - id: "implement"
+    role: "role-engineer"
+    depends_on: ["draft_rfc"]
+    raci:
+      responsible: ["role:role-engineer"]
+      accountable: "human:eng-leads"
+      consulted: ["role:role-architect"]
+    produces:
+      - name: "impl_report"
+        media_type: "text/plain"
+
+  - id: "verify_ci"
+    role: "role-infra"
+    depends_on: ["implement"]
+    raci:
+      responsible: ["role:role-infra"]
+      accountable: "human:exec-board"
+      informed: ["human:eng-leads"]
