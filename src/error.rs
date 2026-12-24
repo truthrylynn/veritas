@@ -86,6 +86,8 @@ pub enum ValidationError {
     CannotResume { run_id: String, reason: String },
     #[error("invalid org definition: {0}")]
     InvalidOrg(String),
+    #[error("invalid authority policy: {0}")]
+    InvalidPolicy(String),
     #[error("duplicate artifact name '{name}' produced by task '{task_id}'")]
     DuplicateArtifactName { task_id: String, name: String },
     #[error("task '{task_id}' references unknown artifact '{artifact}'")]

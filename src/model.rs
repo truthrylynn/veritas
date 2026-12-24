@@ -286,9 +286,19 @@ pub enum OutputMode {
     Json,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskKind {
+    #[default]
+    Agent,
+    ApprovalGate,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskSpec {
     pub id: TaskId,
+    #[serde(default)]
+    pub kind: TaskKind,
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
@@ -297,6 +307,16 @@ pub struct TaskSpec {
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raci: Option<RaciBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_quorum: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approver_groups: Vec<String>,
+    #[serde(default)]
+    pub auto_approve: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub produces: Vec<ArtifactSpec>,
     #[serde(default)]
@@ -358,6 +378,7 @@ pub enum RetryCondition {
 pub enum RunStatus {
     Pending,
     Running,
+    WaitingApproval,
     Succeeded,
     Failed,
     Cancelled,
@@ -368,6 +389,7 @@ impl RunStatus {
         match self {
             RunStatus::Pending => "pending",
             RunStatus::Running => "running",
+            RunStatus::WaitingApproval => "waiting_approval",
             RunStatus::Succeeded => "succeeded",
             RunStatus::Failed => "failed",
             RunStatus::Cancelled => "cancelled",
@@ -380,6 +402,7 @@ impl RunStatus {
 pub enum TaskStatus {
     Pending,
     Running,
+    WaitingApproval,
     Succeeded,
     Failed,
     Skipped,
@@ -391,6 +414,7 @@ impl TaskStatus {
         match self {
             TaskStatus::Pending => "pending",
             TaskStatus::Running => "running",
+            TaskStatus::WaitingApproval => "waiting_approval",
             TaskStatus::Succeeded => "succeeded",
             TaskStatus::Failed => "failed",
             TaskStatus::Skipped => "skipped",

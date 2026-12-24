@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use crate::error::ValidationError;
-use crate::model::{AgentConfig, RetryPolicy, TaskId, TaskSpec, Workflow};
+use crate::model::{AgentConfig, RetryPolicy, TaskId, TaskKind, TaskSpec, Workflow};
 use crate::template::analyze_template;
 
 #[derive(Debug, Clone)]
@@ -142,17 +142,19 @@ pub fn validate_and_plan(
         }
         deps.insert(id.clone(), d);
 
-        match resolve_agent_name(workflow, t) {
-            None => errs.push(ValidationError::MissingAgent {
-                task_id: id.clone(),
-            }),
-            Some(a) if !workflow.agents.contains_key(a) => {
-                errs.push(ValidationError::UnknownAgent {
+        if t.kind == TaskKind::Agent {
+            match resolve_agent_name(workflow, t) {
+                None => errs.push(ValidationError::MissingAgent {
                     task_id: id.clone(),
-                    agent: a.to_string(),
-                })
+                }),
+                Some(a) if !workflow.agents.contains_key(a) => {
+                    errs.push(ValidationError::UnknownAgent {
+                        task_id: id.clone(),
+                        agent: a.to_string(),
+                    })
+                }
+                _ => {}
             }
-            _ => {}
         }
         if let Some(0) = t.timeout_secs {
             errs.push(ValidationError::InvalidTimeout {
@@ -243,6 +245,9 @@ pub fn validate_and_plan(
             let mut fields: Vec<(String, &str, bool)> = Vec::new();
             if let Some(p) = &t.prompt {
                 fields.push(("prompt".into(), p, false));
+            }
+            if let Some(s) = &t.approval_summary {
+                fields.push(("approval_summary".into(), s, false));
             }
             for (i, a) in t.args.iter().flatten().enumerate() {
                 fields.push((format!("args[{i}]"), a, true));

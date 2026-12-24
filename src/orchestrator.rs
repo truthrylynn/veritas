@@ -10,6 +10,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinSet;
 
 use crate::agent::{AgentRegistry, AgentRequest, AgentResponse, detect_json};
+use crate::approval::{ApprovalDecisionKind, ApprovalRecord, ApprovalStatus, ApprovalStore};
 use crate::artifact::{ArtifactRef, ArtifactStore};
 use crate::cancel::CancelToken;
 use crate::dag::{ExecutionPlan, resolve_agent_name, validate_and_plan};
@@ -17,7 +18,7 @@ use crate::error::{AgentError, TemplateError, ValidationError, VeritasError};
 use crate::event::{EventBus, EventEnvelope, EventSink, RunEvent};
 use crate::model::{
     AgentConfig, AttemptRecord, OutputMode, RetryCondition, RetryPolicy, RunId, RunState,
-    RunStatus, TaskId, TaskOutput, TaskState, TaskStatus, Workflow, generate_run_id,
+    RunStatus, TaskId, TaskKind, TaskOutput, TaskState, TaskStatus, Workflow, generate_run_id,
 };
 use crate::store::RunStore;
 use crate::template::{TemplateContext, render_template};
@@ -314,6 +315,7 @@ struct Engine {
     registry: Arc<AgentRegistry>,
     store: Arc<RunStore>,
     artifact_store: ArtifactStore,
+    approval_store: ApprovalStore,
     bus: Arc<EventBus>,
     plan: ExecutionPlan,
     state: RunState,
@@ -388,6 +390,85 @@ impl Engine {
             .iter()
             .filter_map(|a| self.outputs.get(a).map(|o| (a.clone(), o.clone())))
             .collect();
+
+        if self.plan.task_map[&id].kind == TaskKind::ApprovalGate {
+            drop(permit);
+            let spec = self.plan.task_map[&id].clone();
+            let now = Utc::now();
+            if spec.auto_approve {
+                let t = self.task_mut(&id);
+                t.status = TaskStatus::Succeeded;
+                t.started_at = Some(now);
+                t.finished_at = Some(now);
+                t.duration_ms = Some(0);
+                t.exit_code = Some(0);
+                t.output_preview = Some("auto-approved".into());
+                self.save()?;
+                self.emit(RunEvent::TaskSucceeded {
+                    task_id: id.clone(),
+                    attempt: 1,
+                    exit_code: 0,
+                    duration_ms: 0,
+                })?;
+                self.outputs.insert(
+                    id.clone(),
+                    TaskOutput {
+                        output: "auto-approved".into(),
+                        stderr: String::new(),
+                        json_output: None,
+                        exit_code: 0,
+                    },
+                );
+                self.release_dependents(&id)?;
+                return Ok(());
+            }
+
+            let ctx = TemplateContext {
+                workflow_name: &self.workflow.name,
+                run_id: &self.state.run_id,
+                task_id: &id,
+                vars: &self.vars,
+                upstream: &upstream,
+                artifacts: &self.artifacts,
+            };
+            let summary = match &spec.approval_summary {
+                Some(tmpl) => render_template(tmpl, &ctx)?,
+                None => format!("Approval required for gate '{id}'"),
+            };
+            let packet_payload = serde_json::json!({
+                "run_id": self.state.run_id,
+                "workflow_name": self.workflow.name,
+                "task_id": id,
+                "policy_id": spec.policy_ref,
+                "summary": summary,
+                "artifacts": self.artifacts,
+            });
+            let record = ApprovalRecord::new(
+                &self.state.run_id,
+                &id,
+                spec.policy_ref.clone(),
+                summary.clone(),
+                spec.approver_groups.clone(),
+                spec.approval_quorum.unwrap_or(1),
+                &packet_payload,
+            );
+            self.approval_store.save(&record)?;
+            {
+                let t = self.task_mut(&id);
+                t.status = TaskStatus::WaitingApproval;
+                t.started_at = Some(now);
+                t.skip_reason = Some(summary);
+            }
+            self.save()?;
+            self.emit(RunEvent::ApprovalRequested {
+                task_id: id,
+                policy_id: record.policy_id,
+                packet_hash: record.packet_hash,
+                required_quorum: record.required_quorum,
+            })?;
+            return Ok(());
+        }
+
         let job = self
             .build_job(&id, upstream)
             .map_err(|e| (id.clone(), e.to_string()));
@@ -785,6 +866,26 @@ impl Engine {
             self.begin_cancel("cancellation requested")?;
         }
 
+        // If any approval gates are awaiting human decision, suspend gracefully without skipping pending descendants.
+        let waiting_tasks: Vec<TaskId> = self
+            .state
+            .task_order
+            .iter()
+            .filter(|i| self.state.tasks[*i].status == TaskStatus::WaitingApproval)
+            .cloned()
+            .collect();
+        if !waiting_tasks.is_empty() && !self.cancelling {
+            let duration_ms = prior_duration_ms.saturating_add(clock.elapsed().as_millis() as u64);
+            self.state.status = RunStatus::WaitingApproval;
+            self.state.duration_ms = Some(duration_ms);
+            self.save()?;
+            self.emit(RunEvent::RunSuspended {
+                reason: "waiting for human approval".into(),
+                waiting_tasks,
+            })?;
+            return Ok(self.state);
+        }
+
         // Sweep tasks that never ran.
         let leftover: Vec<TaskId> = self
             .state
@@ -849,6 +950,64 @@ impl Orchestrator {
         Self { registry, store }
     }
 
+    /// Records an approval or rejection decision on a suspended `ApprovalGate` task.
+    pub fn decide_approval(
+        &self,
+        run_id_or_prefix: &str,
+        gate_id: &str,
+        actor: &str,
+        decision: ApprovalDecisionKind,
+        comment: Option<String>,
+    ) -> Result<ApprovalRecord, VeritasError> {
+        let run_id = self.store.resolve_run_id(run_id_or_prefix)?;
+        let approval_store = ApprovalStore::new(self.store.root_dir());
+        let mut record = approval_store.load(&run_id, gate_id)?;
+        let quorum_met = record.apply_decision(actor, decision, comment.clone())?;
+        approval_store.save(&record)?;
+
+        let last_seq = self
+            .store
+            .load_events(&run_id)?
+            .last()
+            .map(|e| e.seq)
+            .unwrap_or(0);
+        let sink: Arc<dyn EventSink> = self.store.clone();
+        let bus = EventBus::with_initial_seq(run_id.clone(), Some(sink), last_seq);
+        bus.publish(RunEvent::ApprovalDecided {
+            task_id: gate_id.to_string(),
+            actor: actor.to_string(),
+            decision: decision.as_str().to_string(),
+            comment: comment.clone(),
+            quorum_met,
+        })?;
+
+        let mut state = self.store.load_state(&run_id)?;
+        if let Some(t) = state.tasks.get_mut(gate_id) {
+            match record.status {
+                ApprovalStatus::Approved => {
+                    t.status = TaskStatus::Succeeded;
+                    t.finished_at = Some(Utc::now());
+                    t.exit_code = Some(0);
+                    t.skip_reason = None;
+                    t.output_preview = Some(format!("approved by {actor}"));
+                }
+                ApprovalStatus::Rejected => {
+                    t.status = TaskStatus::Failed;
+                    t.finished_at = Some(Utc::now());
+                    t.skip_reason = None;
+                    t.error = Some(match comment {
+                        Some(c) if !c.is_empty() => format!("rejected by {actor}: {c}"),
+                        _ => format!("rejected by {actor}"),
+                    });
+                }
+                ApprovalStatus::Pending => {}
+            }
+            self.store.save_state(&state)?;
+        }
+
+        Ok(record)
+    }
+
     pub async fn resume(
         &self,
         run_id_or_prefix: &str,
@@ -894,36 +1053,69 @@ impl Orchestrator {
         let mut tasks = BTreeMap::new();
         let mut succeeded_set: HashSet<TaskId> = HashSet::new();
 
+        let approval_store = ApprovalStore::new(self.store.root_dir());
+        let approvals = approval_store.load_all(&run_id)?;
+
         for id in &plan.topological_order {
             let spec = &plan.task_map[id];
-            let agent = resolve_agent_name(&workflow, spec).unwrap_or_default();
+            let agent = if spec.kind == TaskKind::ApprovalGate {
+                "approval_gate"
+            } else {
+                resolve_agent_name(&workflow, spec).unwrap_or_default()
+            };
             if let Some(prev_task) = prev_state.tasks.get(id)
                 && prev_task.status == TaskStatus::Succeeded
             {
-                let (stdout, stderr) = self.store.load_task_output(&run_id, id)?;
-                let output_mode = workflow
-                    .agents
-                    .get(agent)
-                    .map(AgentConfig::output_mode)
-                    .unwrap_or(OutputMode::Text);
-                let json_output = match output_mode {
-                    OutputMode::Json => Some(serde_json::from_str(&stdout).map_err(|e| {
-                        VeritasError::Agent(AgentError::InvalidOutput(format!(
-                            "stored output for task '{id}' is not valid JSON: {e}"
-                        )))
-                    })?),
-                    OutputMode::Text => detect_json(&stdout),
-                };
-                outputs.insert(
-                    id.clone(),
-                    TaskOutput {
-                        output: stdout,
-                        stderr,
-                        json_output,
-                        exit_code: prev_task.exit_code.unwrap_or(0),
-                    },
-                );
+                if spec.kind == TaskKind::ApprovalGate {
+                    outputs.insert(
+                        id.clone(),
+                        TaskOutput {
+                            output: prev_task
+                                .output_preview
+                                .clone()
+                                .unwrap_or_else(|| "approved".into()),
+                            stderr: String::new(),
+                            json_output: None,
+                            exit_code: 0,
+                        },
+                    );
+                } else {
+                    let (stdout, stderr) = self.store.load_task_output(&run_id, id)?;
+                    let output_mode = workflow
+                        .agents
+                        .get(agent)
+                        .map(AgentConfig::output_mode)
+                        .unwrap_or(OutputMode::Text);
+                    let json_output = match output_mode {
+                        OutputMode::Json => Some(serde_json::from_str(&stdout).map_err(|e| {
+                            VeritasError::Agent(AgentError::InvalidOutput(format!(
+                                "stored output for task '{id}' is not valid JSON: {e}"
+                            )))
+                        })?),
+                        OutputMode::Text => detect_json(&stdout),
+                    };
+                    outputs.insert(
+                        id.clone(),
+                        TaskOutput {
+                            output: stdout,
+                            stderr,
+                            json_output,
+                            exit_code: prev_task.exit_code.unwrap_or(0),
+                        },
+                    );
+                }
                 succeeded_set.insert(id.clone());
+                tasks.insert(id.clone(), prev_task.clone());
+            } else if let Some(prev_task) = prev_state.tasks.get(id)
+                && prev_task.status == TaskStatus::WaitingApproval
+            {
+                tasks.insert(id.clone(), prev_task.clone());
+            } else if spec.kind == TaskKind::ApprovalGate
+                && approvals
+                    .get(id)
+                    .is_some_and(|a| a.status == ApprovalStatus::Rejected)
+                && let Some(prev_task) = prev_state.tasks.get(id)
+            {
                 tasks.insert(id.clone(), prev_task.clone());
             } else {
                 tasks.insert(id.clone(), TaskState::new(id, agent, spec.allow_failure));
@@ -989,6 +1181,7 @@ impl Orchestrator {
             registry: self.registry.clone(),
             store: self.store.clone(),
             artifact_store,
+            approval_store,
             bus: Arc::new(bus),
             plan,
             state,
@@ -1041,7 +1234,11 @@ impl Orchestrator {
         let mut tasks = BTreeMap::new();
         for id in &plan.topological_order {
             let spec = &plan.task_map[id];
-            let agent = resolve_agent_name(workflow, spec).unwrap_or_default();
+            let agent = if spec.kind == TaskKind::ApprovalGate {
+                "approval_gate"
+            } else {
+                resolve_agent_name(workflow, spec).unwrap_or_default()
+            };
             tasks.insert(id.clone(), TaskState::new(id, agent, spec.allow_failure));
         }
         let state = RunState {
@@ -1071,6 +1268,7 @@ impl Orchestrator {
             .map(|(k, v)| (k.clone(), v.len()))
             .collect();
         let artifact_store = ArtifactStore::new(self.store.root_dir());
+        let approval_store = ApprovalStore::new(self.store.root_dir());
         let mut eng = Engine {
             workflow: workflow.clone(),
             vars,
@@ -1078,6 +1276,7 @@ impl Orchestrator {
             registry: self.registry.clone(),
             store: self.store.clone(),
             artifact_store,
+            approval_store,
             bus: Arc::new(bus),
             plan,
             state,
