@@ -98,6 +98,24 @@ pub enum RunEvent {
         reason: String,
         waiting_tasks: Vec<TaskId>,
     },
+    BudgetWarning {
+        department_id: String,
+        spent_usd: f64,
+        cap_usd: f64,
+        ratio: f64,
+    },
+    BudgetBlocked {
+        task_id: TaskId,
+        department_id: String,
+        reason: String,
+    },
+    CostRecorded {
+        task_id: TaskId,
+        department_id: String,
+        tokens_in: u64,
+        tokens_out: u64,
+        cost_usd: f64,
+    },
 }
 
 /// Durable event destination (flushed before live delivery).

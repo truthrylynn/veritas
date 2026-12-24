@@ -236,6 +236,20 @@ impl AgentRunner for HttpLlmAgent {
         }
         if let Some(u) = parsed.get("usage") {
             metadata.insert("usage".into(), u.clone());
+            let tokens_in = u
+                .get("prompt_tokens")
+                .or_else(|| u.get("input_tokens"))
+                .and_then(|v| v.as_u64());
+            let tokens_out = u
+                .get("completion_tokens")
+                .or_else(|| u.get("output_tokens"))
+                .and_then(|v| v.as_u64());
+            if let Some(ti) = tokens_in {
+                metadata.insert("tokens_in".into(), serde_json::json!(ti));
+            }
+            if let Some(to) = tokens_out {
+                metadata.insert("tokens_out".into(), serde_json::json!(to));
+            }
         }
 
         Ok(AgentResponse {

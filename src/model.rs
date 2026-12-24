@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::artifact::ArtifactSpec;
+use crate::budget::BudgetPolicySpec;
 use crate::error::{ValidationError, VeritasError};
 use crate::org::RaciBinding;
 
@@ -90,6 +91,8 @@ pub struct Workflow {
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_department: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_policy: Option<BudgetPolicySpec>,
     #[serde(default)]
     pub defaults: WorkflowDefaults,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -317,6 +320,8 @@ pub struct TaskSpec {
     pub approver_groups: Vec<String>,
     #[serde(default)]
     pub auto_approve: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cost_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub produces: Vec<ArtifactSpec>,
     #[serde(default)]
