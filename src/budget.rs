@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -145,12 +146,14 @@ fn serde_err(path: &Path) -> impl FnOnce(serde_json::Error) -> StoreError + '_ {
 #[derive(Debug, Clone)]
 pub struct BudgetLedger {
     root_dir: PathBuf,
+    reservations: Arc<Mutex<BTreeMap<String, f64>>>,
 }
 
 impl BudgetLedger {
     pub fn new(state_dir: impl Into<PathBuf>) -> Self {
         Self {
             root_dir: state_dir.into(),
+            reservations: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -158,6 +161,12 @@ impl BudgetLedger {
         self.root_dir
             .join("ledger")
             .join(format!("{}.jsonl", ts.format("%Y-%m")))
+    }
+
+    fn quarantine_path(&self, ts: DateTime<Utc>) -> PathBuf {
+        self.root_dir
+            .join("ledger")
+            .join(format!("{}.quarantine.jsonl", ts.format("%Y-%m")))
     }
 
     pub fn record(&self, entry: &CostEntry) -> Result<(), StoreError> {
@@ -184,15 +193,49 @@ impl BudgetLedger {
         }
         let text = fs::read_to_string(&path).map_err(io_err(&path))?;
         let mut entries = Vec::new();
+        let mut corrupted = Vec::new();
         for line in text.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            let entry: CostEntry = serde_json::from_str(trimmed).map_err(serde_err(&path))?;
-            entries.push(entry);
+            match serde_json::from_str::<CostEntry>(trimmed) {
+                Ok(entry) => entries.push(entry),
+                Err(_) => corrupted.push(trimmed),
+            }
+        }
+        if !corrupted.is_empty() {
+            let qpath = self.quarantine_path(now);
+            if let Ok(mut f) = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&qpath)
+            {
+                for bad in corrupted {
+                    let _ = writeln!(f, "{bad}");
+                }
+            }
         }
         Ok(entries)
+    }
+
+    /// Returns `(cost_usd, tokens_in, tokens_out)` recorded for a specific `run_id`.
+    pub fn summarize_run(
+        &self,
+        run_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(f64, u64, u64), StoreError> {
+        let mut cost = 0.0;
+        let mut tin = 0u64;
+        let mut tout = 0u64;
+        for e in self.load_month(now)? {
+            if e.run_id == run_id {
+                cost += e.cost_usd;
+                tin += e.tokens_in;
+                tout += e.tokens_out;
+            }
+        }
+        Ok((cost, tin, tout))
     }
 
     pub fn summarize_current_month(
@@ -220,6 +263,7 @@ impl BudgetLedger {
     }
 
     /// Evaluates pre-flight budget caps for `department_id` before executing a task.
+    /// Enforces Fail-Closed when a budget policy defines departments and `department_id` is missing.
     pub fn check_preflight(
         &self,
         policy: &BudgetPolicySpec,
@@ -228,14 +272,66 @@ impl BudgetLedger {
         estimated_cost_usd: f64,
         now: DateTime<Utc>,
     ) -> Result<BudgetCheckOutcome, StoreError> {
+        self.evaluate_preflight(
+            policy,
+            department_id,
+            run_id,
+            estimated_cost_usd,
+            now,
+            false,
+        )
+    }
+
+    /// Two-Phase Reservation pre-flight: atomically reserves `estimated_cost_usd` under a mutex
+    /// so parallel tasks in the same department cannot race past budget caps.
+    pub fn reserve_preflight(
+        &self,
+        policy: &BudgetPolicySpec,
+        department_id: &str,
+        run_id: &str,
+        estimated_cost_usd: f64,
+        now: DateTime<Utc>,
+    ) -> Result<BudgetCheckOutcome, StoreError> {
+        self.evaluate_preflight(policy, department_id, run_id, estimated_cost_usd, now, true)
+    }
+
+    /// Releases a previously reserved amount after a task settles or aborts.
+    pub fn release_reservation(&self, department_id: &str, reserved_usd: f64) {
+        if let Ok(mut guard) = self.reservations.lock()
+            && let Some(val) = guard.get_mut(department_id)
+        {
+            *val = (*val - reserved_usd).max(0.0);
+        }
+    }
+
+    fn evaluate_preflight(
+        &self,
+        policy: &BudgetPolicySpec,
+        department_id: &str,
+        run_id: &str,
+        estimated_cost_usd: f64,
+        now: DateTime<Utc>,
+        reserve: bool,
+    ) -> Result<BudgetCheckOutcome, StoreError> {
         let Some(cap) = policy.cap_for(department_id) else {
+            if policy.global.hard_stop_on_exhaustion && !policy.departments.is_empty() {
+                return Ok(BudgetCheckOutcome::HardLimitExceeded {
+                    department_id: department_id.to_string(),
+                    reason: format!(
+                        "fail-closed: department '{department_id}' is not registered in budget policy"
+                    ),
+                });
+            }
             return Ok(BudgetCheckOutcome::Ok);
         };
+        let mut res_guard = self.reservations.lock().unwrap_or_else(|e| e.into_inner());
+        let in_flight = *res_guard.get(department_id).unwrap_or(&0.0);
+
         let entries = self.load_month(now)?;
         let today = now.date_naive();
-        let mut monthly = 0.0;
-        let mut daily = 0.0;
-        let mut run_cost = 0.0;
+        let mut monthly = in_flight;
+        let mut daily = in_flight;
+        let mut run_cost = in_flight;
         let mut run_tokens: u64 = 0;
         for e in entries {
             if e.department_id != department_id {
@@ -258,7 +354,7 @@ impl BudgetLedger {
                 return Ok(BudgetCheckOutcome::HardLimitExceeded {
                     department_id: department_id.to_string(),
                     reason: format!(
-                        "monthly budget cap exceeded: spent ${monthly:.4} + est ${estimated_cost_usd:.4} > cap ${mcap:.2}"
+                        "monthly budget cap exceeded: spent+reserved ${monthly:.4} + est ${estimated_cost_usd:.4} > cap ${mcap:.2}"
                     ),
                 });
             }
@@ -268,7 +364,7 @@ impl BudgetLedger {
                 return Ok(BudgetCheckOutcome::HardLimitExceeded {
                     department_id: department_id.to_string(),
                     reason: format!(
-                        "daily budget cap exceeded: spent ${daily:.4} + est ${estimated_cost_usd:.4} > cap ${dcap:.2}"
+                        "daily budget cap exceeded: spent+reserved ${daily:.4} + est ${estimated_cost_usd:.4} > cap ${dcap:.2}"
                     ),
                 });
             }
@@ -278,7 +374,7 @@ impl BudgetLedger {
                 return Ok(BudgetCheckOutcome::HardLimitExceeded {
                     department_id: department_id.to_string(),
                     reason: format!(
-                        "per-run budget cap exceeded: spent ${run_cost:.4} + est ${estimated_cost_usd:.4} > cap ${rcap:.2}"
+                        "per-run budget cap exceeded: spent+reserved ${run_cost:.4} + est ${estimated_cost_usd:.4} > cap ${rcap:.2}"
                     ),
                 });
             }
@@ -290,6 +386,10 @@ impl BudgetLedger {
                     reason: format!("per-run token cap exceeded: {run_tokens} >= {tcap}"),
                 });
             }
+        }
+
+        if reserve && estimated_cost_usd > 0.0 {
+            *res_guard.entry(department_id.to_string()).or_insert(0.0) += estimated_cost_usd;
         }
 
         let warn_ratio = policy.global.warn_threshold_ratio.clamp(0.0, 1.0);

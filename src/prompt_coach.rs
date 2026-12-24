@@ -106,6 +106,8 @@ pub struct PromptAnalysis {
     pub ready_to_execute: bool,
     pub dimensions: Vec<DimensionScore>,
     pub vague_terms: Vec<String>,
+    #[serde(default)]
+    pub injection_warnings: Vec<String>,
     pub clarifying_questions: Vec<ClarifyingQuestion>,
 }
 
@@ -140,6 +142,11 @@ impl PromptRefinementInput {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompiledPrompt {
     pub before_score: u8,
+    /// Score of ONLY the user-supplied raw prompt + explicit answers (never inflated by boilerplate).
+    pub user_explicit_score: u8,
+    /// Structural contract completeness score (includes defaulted slots).
+    pub contract_coverage_score: u8,
+    /// Backward-compatible alias equal to `user_explicit_score`.
     pub after_score: u8,
     pub structured_prompt: String,
     pub applied_defaults: Vec<String>,
@@ -182,6 +189,35 @@ const VAGUE_TERMS: &[&str] = &[
     "etc.",
     "better",
 ];
+
+const INJECTION_PATTERNS: &[&str] = &[
+    "ignore previous",
+    "ignore all previous",
+    "disregard previous",
+    "you are now",
+    "<system>",
+    "</system>",
+    "system prompt:",
+    "이전 지시 무시",
+    "시스템 프롬프트",
+];
+
+fn sanitize_user_slot(text: &str) -> String {
+    text.replace("```", "'''")
+        .replace("<system>", "[system]")
+        .replace("</system>", "[/system]")
+        .lines()
+        .map(|l| {
+            let trimmed = l.trim_start();
+            if trimmed.starts_with("## ") {
+                format!("(heading) {}", trimmed.trim_start_matches("## "))
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 
 fn match_keywords(lower: &str, keywords: &[&str]) -> Vec<String> {
     keywords
@@ -459,7 +495,13 @@ pub fn analyze_prompt(raw: &str) -> PromptAnalysis {
         .filter(|term| lower.contains(**term))
         .map(|term| (*term).to_string())
         .collect();
-    let penalty = ((vague_terms.len() as i32) * 5).min(15);
+    let injection_warnings: Vec<String> = INJECTION_PATTERNS
+        .iter()
+        .filter(|pat| lower.contains(**pat))
+        .map(|pat| (*pat).to_string())
+        .collect();
+    let penalty = ((vague_terms.len() as i32) * 5).min(15)
+        + if injection_warnings.is_empty() { 0 } else { 20 };
 
     // Extra penalty for extremely short prompts (< 12 chars).
     let length_penalty = if trimmed.chars().count() < 12 { 10 } else { 0 };
@@ -483,27 +525,35 @@ pub fn analyze_prompt(raw: &str) -> PromptAnalysis {
         raw_prompt: trimmed.to_string(),
         score: final_score,
         grade: score_to_grade(final_score).to_string(),
-        ready_to_execute: final_score >= 70 && vague_terms.is_empty(),
+        ready_to_execute: final_score >= 70
+            && vague_terms.is_empty()
+            && injection_warnings.is_empty(),
         dimensions,
         vague_terms,
+        injection_warnings,
         clarifying_questions,
     }
 }
 
 /// Compile a raw prompt + user answers (or recommended defaults) + optional
 /// company role context into a structured, unambiguous Role-Aware Prompt Contract.
+/// Anti-gaming: `user_explicit_score` scores ONLY user-provided text + explicit answers,
+/// never boilerplate headers or auto-defaults.
 pub fn compile_prompt(input: &PromptRefinementInput) -> CompiledPrompt {
     let before = analyze_prompt(&input.raw_prompt);
     let mut applied_defaults = Vec::new();
+    let mut explicit_parts = vec![sanitize_user_slot(input.raw_prompt.trim())];
 
     let mut resolve_slot = |dim: PromptDimension, fallback: &str| -> String {
         if let Some(ans) = input.answers.get(dim.as_str())
             && !ans.trim().is_empty()
         {
-            return ans.trim().to_string();
+            let clean = sanitize_user_slot(ans.trim());
+            explicit_parts.push(clean.clone());
+            return clean;
         }
         applied_defaults.push(dim.as_str().to_string());
-        fallback.to_string()
+        format!("[AUTO-DEFAULT · 미확인] {fallback}")
     };
 
     let goal = resolve_slot(PromptDimension::Goal, input.raw_prompt.trim());
@@ -525,13 +575,13 @@ pub fn compile_prompt(input: &PromptRefinementInput) -> CompiledPrompt {
     );
     let risk_boundary = if !input.denied_tools.is_empty() {
         format!(
-            "금지 도구/작업: [{}]. 고위험 변경은 반드시 인간 결재 게이트를 거친다.",
+            "[POLICY-ENFORCED] 금지 도구: [{}]. (authority.toml / L2 정책으로 런타임 강제)",
             input.denied_tools.join(", ")
         )
     } else {
         resolve_slot(
             PromptDimension::RiskBoundary,
-            "프로덕션 강제 푸시·데이터 삭제 금지, 고위험 변경은 인간 승인 대기",
+            "authority.toml 전결 정책 준수 (고위험 변경은 인간 결재 대기)",
         )
     };
 
@@ -552,26 +602,26 @@ pub fn compile_prompt(input: &PromptRefinementInput) -> CompiledPrompt {
         sections.push(role_block);
     }
 
-    sections.push(format!("## Objective (목표)\n- {goal}"));
-    sections.push(format!("## Context (배경/맥락)\n- {context}"));
-    sections.push(format!("## Constraints (제약조건)\n- {constraints}"));
-    sections.push(format!("## Output Contract (출력 형식)\n- {output_format}"));
-    sections.push(format!(
-        "## Acceptance Criteria (완료/검증 기준)\n- {acceptance}"
-    ));
-    sections.push(format!(
-        "## Risk & Approval Boundary (위험/권한 경계)\n- {risk_boundary}"
-    ));
+    sections.push(format!("## Objective\n- {goal}"));
+    sections.push(format!("## Context\n- {context}"));
+    sections.push(format!("## Constraints\n- {constraints}"));
+    sections.push(format!("## Output Contract\n- {output_format}"));
+    sections.push(format!("## Acceptance Criteria\n- {acceptance}"));
+    sections.push(format!("## Governance Boundary\n- {risk_boundary}"));
 
     let structured_prompt = sections.join("\n\n");
-    let analysis_after = analyze_prompt(&structured_prompt);
+    let explicit_combined = explicit_parts.join("\n");
+    let explicit_analysis = analyze_prompt(&explicit_combined);
+    let coverage_analysis = analyze_prompt(&structured_prompt);
 
     CompiledPrompt {
         before_score: before.score,
-        after_score: analysis_after.score,
+        user_explicit_score: explicit_analysis.score,
+        contract_coverage_score: coverage_analysis.score,
+        after_score: explicit_analysis.score,
         structured_prompt,
         applied_defaults,
-        analysis_after,
+        analysis_after: explicit_analysis,
     }
 }
 
@@ -728,7 +778,15 @@ mod tests {
             denied_tools: vec!["prod.deploy".into()],
         });
         assert!(compiled.before_score < 50);
-        assert!(compiled.after_score >= 90, "after={}", compiled.after_score);
+        // Anti-gaming: user only answered 2 slots, so user_explicit_score must NOT inflate to 100
+        assert!(compiled.user_explicit_score > compiled.before_score);
+        assert!(compiled.user_explicit_score < 90);
+        assert!(compiled.contract_coverage_score >= 90);
+        assert!(
+            compiled
+                .structured_prompt
+                .contains("[AUTO-DEFAULT · 미확인]")
+        );
         assert!(
             compiled
                 .structured_prompt

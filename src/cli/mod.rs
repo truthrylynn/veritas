@@ -149,6 +149,9 @@ pub enum Command {
         /// Approver identity (e.g. ceo@veritas.local)
         #[arg(long)]
         by: String,
+        /// Optional Stage 1 TOCTOU packet hash prefix (>= 8 chars) to verify before approving
+        #[arg(long)]
+        packet_hash: Option<String>,
         /// Optional approval comment
         #[arg(long)]
         comment: Option<String>,
@@ -337,6 +340,19 @@ pub enum WorkOrderCommand {
         concurrency: Option<usize>,
         #[arg(long)]
         fail_fast: bool,
+        #[arg(long = "var", value_parser = parse_kv)]
+        vars: Vec<(String, String)>,
+    },
+    /// Resume a suspended/failed WorkOrder and synchronize ticket status
+    Resume {
+        /// WorkOrder ticket id
+        id: String,
+        #[arg(short, long)]
+        concurrency: Option<usize>,
+        #[arg(long)]
+        fail_fast: bool,
+        #[arg(long)]
+        force: bool,
         #[arg(long = "var", value_parser = parse_kv)]
         vars: Vec<(String, String)>,
     },
@@ -573,6 +589,7 @@ pub async fn execute(cli: Cli) -> Result<u8, VeritasError> {
                 .await;
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), printer).await;
             let state = state?;
+            let _ = WorkOrderStore::new(&cli.state_dir).sync_from_run(&state.run_id, state.status);
             if cli.json {
                 print_json(&serde_json::to_value(&state).expect("serializable"));
             } else {
@@ -615,6 +632,7 @@ pub async fn execute(cli: Cli) -> Result<u8, VeritasError> {
                 .await;
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), printer).await;
             let state = state?;
+            let _ = WorkOrderStore::new(&cli.state_dir).sync_from_run(&state.run_id, state.status);
             if cli.json {
                 print_json(&serde_json::to_value(&state).expect("serializable"));
             } else {
@@ -739,16 +757,18 @@ pub async fn execute(cli: Cli) -> Result<u8, VeritasError> {
             run_id,
             task_id,
             by,
+            packet_hash,
             comment,
         } => {
             let orchestrator =
                 Orchestrator::new(Arc::new(AgentRegistry::with_defaults()), Arc::new(store));
-            let rec = orchestrator.decide_approval(
+            let rec = orchestrator.decide_approval_with_hash(
                 &run_id,
                 &task_id,
                 &by,
                 ApprovalDecisionKind::Approved,
                 comment,
+                packet_hash.as_deref(),
             )?;
             if cli.json {
                 print_json(&serde_json::to_value(&rec).expect("serializable"));
@@ -866,7 +886,7 @@ pub async fn execute(cli: Cli) -> Result<u8, VeritasError> {
             }
         },
         Command::WorkOrder { command } => {
-            let wo_store = WorkOrderStore::new(store.root_dir());
+            let wo_store = WorkOrderStore::new(&cli.state_dir);
             match command {
                 WorkOrderCommand::Create {
                     id,
@@ -950,6 +970,15 @@ pub async fn execute(cli: Cli) -> Result<u8, VeritasError> {
                         Arc::new(AgentRegistry::with_defaults()),
                         Arc::new(store.clone()),
                     );
+                    let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+                    let quiet_stream = cli.json;
+                    let printer = tokio::spawn(async move {
+                        while let Some(ev) = obs_rx.recv().await {
+                            if !quiet_stream {
+                                eprintln!("{}", output::format_event_line(&ev));
+                            }
+                        }
+                    });
                     let base_working_dir = std::env::current_dir()?;
                     let state = orchestrator
                         .run(
@@ -963,9 +992,11 @@ pub async fn execute(cli: Cli) -> Result<u8, VeritasError> {
                                 base_working_dir,
                             },
                             cancel,
-                            None,
+                            Some(obs_tx),
                         )
-                        .await?;
+                        .await;
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), printer).await;
+                    let state = state?;
 
                     wo.run_id = Some(state.run_id.clone());
                     wo.status = match state.status {
@@ -986,6 +1017,80 @@ pub async fn execute(cli: Cli) -> Result<u8, VeritasError> {
                     } else {
                         println!(
                             "WorkOrder '{}' -> status={}\n",
+                            wo.ticket_id,
+                            wo.status.as_str()
+                        );
+                        print!(
+                            "{}",
+                            format_run_briefing(&briefing, BriefingFormat::Terminal)
+                        );
+                    }
+                    Ok(exit_code_for(state.status))
+                }
+                WorkOrderCommand::Resume {
+                    id,
+                    concurrency,
+                    fail_fast,
+                    force,
+                    vars,
+                } => {
+                    let mut wo = wo_store.load(&id)?;
+                    let Some(run_id) = wo.run_id.clone() else {
+                        return Err(VeritasError::Validation(ValidationError::InvalidPolicy(
+                            format!("work order '{id}' has no associated run_id to resume"),
+                        )));
+                    };
+                    let vars: BTreeMap<String, String> = vars.into_iter().collect();
+                    let cancel = CancelToken::new();
+                    spawn_signal_listener(cancel.clone());
+                    let orchestrator = Orchestrator::new(
+                        Arc::new(AgentRegistry::with_defaults()),
+                        Arc::new(store.clone()),
+                    );
+                    let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+                    let quiet_stream = cli.json;
+                    let printer = tokio::spawn(async move {
+                        while let Some(ev) = obs_rx.recv().await {
+                            if !quiet_stream {
+                                eprintln!("{}", output::format_event_line(&ev));
+                            }
+                        }
+                    });
+                    let state = orchestrator
+                        .resume(
+                            &run_id,
+                            ResumeOptions {
+                                concurrency,
+                                fail_fast: if fail_fast { Some(true) } else { None },
+                                force,
+                                vars,
+                                base_working_dir: None,
+                            },
+                            cancel,
+                            Some(obs_tx),
+                        )
+                        .await;
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), printer).await;
+                    let state = state?;
+
+                    wo.status = match state.status {
+                        RunStatus::Succeeded => WorkOrderStatus::Completed,
+                        RunStatus::WaitingApproval => WorkOrderStatus::WaitingApproval,
+                        RunStatus::Failed | RunStatus::Cancelled => WorkOrderStatus::Failed,
+                        RunStatus::Pending | RunStatus::Running => WorkOrderStatus::InProgress,
+                    };
+                    wo.updated_at = chrono::Utc::now();
+                    wo_store.save(&wo)?;
+
+                    let briefing = build_run_briefing(&store, &state.run_id)?;
+                    if cli.json {
+                        print_json(&serde_json::json!({
+                            "work_order": wo,
+                            "briefing": briefing,
+                        }));
+                    } else {
+                        println!(
+                            "WorkOrder '{}' resumed -> status={}\n",
                             wo.ticket_id,
                             wo.status.as_str()
                         );
@@ -1107,8 +1212,11 @@ pub async fn execute(cli: Cli) -> Result<u8, VeritasError> {
                     print_json(&serde_json::to_value(&compiled).expect("serializable"));
                 } else {
                     println!(
-                        "Prompt Refined: {}/100 -> {}/100 (Grade {})\n",
-                        compiled.before_score, compiled.after_score, compiled.analysis_after.grade
+                        "Prompt Refined: user_explicit {}/100 -> {}/100 (contract_coverage={}/100, auto_defaults={})\n",
+                        compiled.before_score,
+                        compiled.user_explicit_score,
+                        compiled.contract_coverage_score,
+                        compiled.applied_defaults.len()
                     );
                     println!("{}", compiled.structured_prompt);
                 }

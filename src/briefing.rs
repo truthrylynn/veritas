@@ -37,6 +37,9 @@ pub struct ApprovalDossierItem {
     pub workflow_name: String,
     pub gate_id: String,
     pub status: String,
+    #[serde(default)]
+    pub risk_level: Option<String>,
+    pub requires_packet_hash: bool,
     pub summary: String,
     pub approvals_received: usize,
     pub required_quorum: usize,
@@ -58,6 +61,11 @@ pub struct RunBriefing {
     pub tasks_waiting_approval: usize,
     pub tasks_failed: usize,
     pub duration_ms: Option<u64>,
+    pub bottleneck_task_id: Option<String>,
+    pub bottleneck_duration_ms: Option<u64>,
+    pub run_cost_usd: f64,
+    pub run_tokens_in: u64,
+    pub run_tokens_out: u64,
     pub tasks: Vec<TaskProgressItem>,
     pub artifacts: Vec<ArtifactRef>,
     pub approvals: Vec<ApprovalDossierItem>,
@@ -115,21 +123,32 @@ pub fn build_run_briefing(
                 .filter(|d| d.decision == ApprovalDecisionKind::Approved)
                 .count();
             let short = rec.packet_hash.chars().take(12).collect::<String>();
+            let high_risk = rec.risk_level.as_deref() == Some("high") || rec.required_quorum >= 2;
+            let approve_command = if high_risk {
+                format!(
+                    "veritas approve {} {} --by <approver-id> --packet-hash {}",
+                    resolved, gate_id, short
+                )
+            } else {
+                format!(
+                    "veritas approve {} {} --by <approver-id>",
+                    resolved, gate_id
+                )
+            };
             ApprovalDossierItem {
                 run_id: resolved.clone(),
                 workflow_name: state.workflow_name.clone(),
                 gate_id: gate_id.clone(),
                 status: rec.status.as_str().to_string(),
+                risk_level: rec.risk_level,
+                requires_packet_hash: high_risk,
                 summary: rec.summary,
                 approvals_received: received,
                 required_quorum: rec.required_quorum as usize,
                 approver_groups: rec.approver_groups,
                 packet_hash: rec.packet_hash,
                 packet_hash_short: short,
-                approve_command: format!(
-                    "veritas approve {} {} --by <approver-id>",
-                    resolved, gate_id
-                ),
+                approve_command,
                 reject_command: format!(
                     "veritas reject {} {} --by <approver-id> --comment \"<reason>\"",
                     resolved, gate_id
@@ -138,8 +157,17 @@ pub fn build_run_briefing(
         })
         .collect();
 
-    let department_spend =
-        BudgetLedger::new(store.root_dir()).summarize_current_month(chrono::Utc::now())?;
+    let ledger = BudgetLedger::new(store.root_dir());
+    let now = chrono::Utc::now();
+    let (run_cost_usd, run_tokens_in, run_tokens_out) = ledger.summarize_run(&resolved, now)?;
+    let department_spend = ledger.summarize_current_month(now)?;
+
+    let (bottleneck_task_id, bottleneck_duration_ms) = tasks
+        .iter()
+        .filter_map(|t| t.duration_ms.map(|d| (t.task_id.clone(), d)))
+        .max_by_key(|(_, d)| *d)
+        .map(|(id, d)| (Some(id), Some(d)))
+        .unwrap_or((None, None));
 
     let next_action = match state.status {
         RunStatus::WaitingApproval => {
@@ -179,6 +207,11 @@ pub fn build_run_briefing(
         tasks_waiting_approval,
         tasks_failed,
         duration_ms: state.duration_ms,
+        bottleneck_task_id,
+        bottleneck_duration_ms,
+        run_cost_usd,
+        run_tokens_in,
+        run_tokens_out,
         tasks,
         artifacts,
         approvals,
@@ -187,11 +220,11 @@ pub fn build_run_briefing(
     })
 }
 
-/// Scan recent runs for all pending approval gates (Cognitive Forcing Approval Dossier).
+/// Scan waiting runs for all pending approval gates (no 50-run silent truncation).
 pub fn collect_pending_approvals(
     store: &RunStore,
 ) -> Result<Vec<ApprovalDossierItem>, VeritasError> {
-    let runs = store.list_runs(Some(RunStatus::WaitingApproval), 50)?;
+    let runs = store.list_runs(Some(RunStatus::WaitingApproval), 10_000)?;
     let approval_store = ApprovalStore::new(store.root_dir());
     let mut items = Vec::new();
     for run in runs {
@@ -204,21 +237,33 @@ pub fn collect_pending_approvals(
                     .filter(|d| d.decision == ApprovalDecisionKind::Approved)
                     .count();
                 let short = rec.packet_hash.chars().take(12).collect::<String>();
+                let high_risk =
+                    rec.risk_level.as_deref() == Some("high") || rec.required_quorum >= 2;
+                let approve_command = if high_risk {
+                    format!(
+                        "veritas approve {} {} --by <approver-id> --packet-hash {}",
+                        run.run_id, gate_id, short
+                    )
+                } else {
+                    format!(
+                        "veritas approve {} {} --by <approver-id>",
+                        run.run_id, gate_id
+                    )
+                };
                 items.push(ApprovalDossierItem {
                     run_id: run.run_id.clone(),
                     workflow_name: run.workflow_name.clone(),
                     gate_id: gate_id.clone(),
                     status: rec.status.as_str().to_string(),
+                    risk_level: rec.risk_level,
+                    requires_packet_hash: high_risk,
                     summary: rec.summary,
                     approvals_received: received,
                     required_quorum: rec.required_quorum as usize,
                     approver_groups: rec.approver_groups,
                     packet_hash: rec.packet_hash,
                     packet_hash_short: short,
-                    approve_command: format!(
-                        "veritas approve {} {} --by <approver-id>",
-                        run.run_id, gate_id
-                    ),
+                    approve_command,
                     reject_command: format!(
                         "veritas reject {} {} --by <approver-id> --comment \"<reason>\"",
                         run.run_id, gate_id
@@ -245,7 +290,7 @@ pub fn format_run_briefing(b: &RunBriefing, format: BriefingFormat) -> String {
     match format {
         BriefingFormat::Terminal => {
             let mut out = format!(
-                "=== Veritas Executive Briefing ===\nRun:      {}  ({})\nStatus:   {}\nProgress: {}  ({}/{} succeeded, {} waiting, {} failed)\n",
+                "=== Veritas Executive Briefing ===\nRun:      {}  ({})\nStatus:   {}\nProgress: {}  ({}/{} succeeded, {} waiting, {} failed)\nRun Cost: ${:.4}  (tokens: in={} / out={})\n",
                 b.run_id,
                 b.workflow_name,
                 b.status,
@@ -253,19 +298,29 @@ pub fn format_run_briefing(b: &RunBriefing, format: BriefingFormat) -> String {
                 b.tasks_succeeded,
                 b.tasks_total,
                 b.tasks_waiting_approval,
-                b.tasks_failed
+                b.tasks_failed,
+                b.run_cost_usd,
+                b.run_tokens_in,
+                b.run_tokens_out
             );
+            if let (Some(bt), Some(bd)) = (&b.bottleneck_task_id, b.bottleneck_duration_ms) {
+                out.push_str(&format!("Bottleneck: {bt} ({bd}ms)\n"));
+            }
 
             out.push_str("\n[Tasks]\n");
             for t in &b.tasks {
+                let dur = t
+                    .duration_ms
+                    .map(|d| format!("{d}ms"))
+                    .unwrap_or_else(|| "-".into());
                 let note = t
                     .note
                     .as_deref()
                     .map(|n| format!("  // {n}"))
                     .unwrap_or_default();
                 out.push_str(&format!(
-                    "  - {:<22} {:<16} attempts={}{note}\n",
-                    t.task_id, t.status, t.attempts
+                    "  - {:<22} {:<16} {:>7}  attempts={}{note}\n",
+                    t.task_id, t.status, dur, t.attempts
                 ));
             }
 

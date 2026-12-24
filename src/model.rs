@@ -93,6 +93,8 @@ pub struct Workflow {
     pub owner_department: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_policy: Option<BudgetPolicySpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub human_groups: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub defaults: WorkflowDefaults,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -318,10 +320,20 @@ pub struct TaskSpec {
     pub approval_quorum: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub approver_groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_approvers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_risk_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_requester: Option<String>,
     #[serde(default)]
     pub auto_approve: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denied_tools: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub produces: Vec<ArtifactSpec>,
     #[serde(default)]

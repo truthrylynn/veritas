@@ -329,6 +329,11 @@ pub fn compile_workflow_with_org(
     }
 
     let mut compiled = workflow.clone();
+    for (gid, grp) in &company.humans.groups {
+        compiled
+            .human_groups
+            .insert(gid.clone(), grp.members.clone());
+    }
 
     for task in &mut compiled.tasks {
         if let Some(ref role_id) = task.role {
@@ -348,6 +353,15 @@ pub fn compile_workflow_with_org(
                     {
                         *system_prompt = role.mission.clone();
                     }
+                    // L1 denied_tools guard on process command
+                    if let AgentConfig::Process { ref command, .. } = cfg
+                        && role.permissions.denied_tools.iter().any(|d| d == command)
+                    {
+                        errs.push(ValidationError::InvalidOrg(format!(
+                            "task '{}' role '{}' attempts to run denied tool '{command}'",
+                            task.id, role_id
+                        )));
+                    }
                     compiled.agents.entry(agent_key.clone()).or_insert(cfg);
                     if task.agent.is_none() {
                         task.agent = Some(agent_key);
@@ -365,6 +379,31 @@ pub fn compile_workflow_with_org(
                         task.env
                             .entry("VERITAS_ALLOWED_TOOLS".into())
                             .or_insert_with(|| role.permissions.tools.join(","));
+                    }
+                    if !role.permissions.denied_tools.is_empty() {
+                        task.denied_tools = role.permissions.denied_tools.clone();
+                        task.env
+                            .entry("VERITAS_DENIED_TOOLS".into())
+                            .or_insert_with(|| role.permissions.denied_tools.join(","));
+                    }
+                    if task.estimated_cost_usd.is_none()
+                        && let Some(cap) = role.permissions.max_cost_per_task_usd
+                    {
+                        task.estimated_cost_usd = Some(cap);
+                    }
+                }
+            }
+        }
+        // Resolve human:<group> approver groups into concrete allowed_approvers for RBAC.
+        if !task.approver_groups.is_empty() && task.allowed_approvers.is_empty() {
+            for grp_ref in &task.approver_groups {
+                if let Some(gid) = grp_ref.strip_prefix("human:")
+                    && let Some(members) = compiled.human_groups.get(gid)
+                {
+                    for m in members {
+                        if !task.allowed_approvers.contains(m) {
+                            task.allowed_approvers.push(m.clone());
+                        }
                     }
                 }
             }
