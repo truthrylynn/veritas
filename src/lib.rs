@@ -9,6 +9,8 @@ pub mod budget;
 pub mod cancel;
 pub mod cli;
 pub mod dag;
+#[cfg(feature = "desktop")]
+pub mod desktop;
 pub mod error;
 pub mod eval;
 pub mod event;
