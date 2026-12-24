@@ -85,11 +85,12 @@ production
 5. **테스트 배포 (`review/{yyyymmdd}` → `staging`)**
    - `review/{yyyymmdd}` 검수가 끝난 내용을 `staging`으로 병합하여 운영 배포 전 통합 테스트를 진행합니다.
 6. **운영 배포 (`staging` → `production`)**
-   - `staging` 검증이 완료되고 최종 승인이 떨어진 경우에만 `production`으로 병합 및 태그(`vX.Y.Z`)를 생성합니다.
+   - `staging` 검증이 완료되고 최종 승인이 떨어진 경우에만 `production`으로 **Squash Merge** (`gh pr merge --squash` — 1 릴리스 = 1 커밋)로 병합하고, Annotated SemVer 태그(`vX.Y.Z`) 및 GitHub Release(`gh release create vX.Y.Z`)를 생성합니다.
 
 ### 병합 및 브랜치 정리 원칙
 
-- **Rebase Merge 원칙**: 모든 PR·브랜치 병합은 `rebase merge` (`gh pr merge --rebase --delete-branch` 또는 `git rebase` 후 fast-forward)로 수행하여 **merge commit을 남기지 않습니다**. (`--no-ff` 등 merge commit을 생성하는 병합은 사용하지 않습니다.)
+- **개발·검수 계층 Rebase Merge (`{bot-name}/*` → `review/{yyyymmdd}` → `staging`)**: 작업 브랜치의 PR·병합은 `rebase merge` (`gh pr merge --rebase --delete-branch`)로 수행하여 merge commit 없이 선형 이력을 유지합니다.
+- **운영 배포 계층 Squash Merge (`staging` → `production`)**: `production` 브랜치로의 릴리스 병합은 **Squash Merge** (`gh pr merge --squash`)를 사용하여 버전별 단일 릴리스 커밋으로 관리하고, 즉시 SemVer 태그(`vX.Y.Z`)와 GitHub Release를 발행합니다.
 - **머지된 브랜치 즉시 삭제**: 병합이 완료된 `{bot-name}/*`, `feat/*`, `feature/*`, `hotfix/*` 브랜치와 worktree는 로컬·원격(`origin`) 모두 즉시 삭제합니다.
 
 ### 긴급 수정(Hotfix) 흐름
@@ -117,7 +118,7 @@ hotfix/{작업내용}_{yyyymmdd}
 1. **기본 브랜치 `production` 사용**: 저장소의 기본 브랜치는 `production`이며 `main` 브랜치는 사용하지 않습니다.
 2. **상위 브랜치 보호**: 에이전트는 어떤 경우에도 `production`, `staging`, `review/{yyyymmdd}` 브랜치에 직접 커밋하거나 `git push --force`를 실행할 수 없습니다.
 3. **승인 없는 병합 금지**: 작업 완료 시 변경 사항 요약과 테스트 결과를 보고하고, 사용자의 명시적 승인 없이 `review/{yyyymmdd}` 이상의 상위 브랜치로 자동 병합하지 않습니다.
-4. **Rebase Merge 원칙**: 모든 PR·브랜치 병합은 `rebase merge`(`gh pr merge --rebase --delete-branch` 또는 `git rebase` 후 fast-forward)로 수행하여 merge commit을 남기지 않습니다.
+4. **계층별 병합 원칙**: 개발·검수 계층(`{bot-name}/*` → `review/{yyyymmdd}` → `staging`)은 `rebase merge`, 운영 릴리스(`staging` → `production`)는 **`squash merge` + 버전 태그(`vX.Y.Z`) & GitHub Release 발행**을 따릅니다.
 5. **충돌 처리**: 병합 또는 리베이스 중 충돌(Conflict)이 발생하면 임의로 코드를 덮어쓰지 않고 즉시 작업을 중단한 뒤 충돌 파일과 원인을 보고합니다.
 6. **병합 완료 브랜치 즉시 삭제**: 병합이 완료된 `{bot-name}/*`, `feat/*`, `feature/*`, `hotfix/*` 브랜치와 worktree는 로컬·원격(`origin`) 모두 즉시 삭제합니다 (`gh pr merge --rebase --delete-branch` 활용, 필요 시 `git worktree remove`, `git branch -d`, `git push origin --delete <branch>`).
 7. **히스토리 오염 방지**: 작업 중 다른 에이전트의 브랜치나 관련 없는 파일을 임의로 수정하지 않습니다.
