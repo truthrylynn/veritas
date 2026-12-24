@@ -215,6 +215,18 @@ pub enum Command {
         #[arg(long, value_enum, default_value_t = ReportFormatArg::Terminal)]
         format: ReportFormatArg,
     },
+    /// Launch the embedded local Veritas Control Plane GUI (127.0.0.1 loopback only)
+    Ui {
+        /// Loopback host to bind (127.0.0.1 or ::1; non-loopback is rejected)
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Local port to bind (0 selects an ephemeral port)
+        #[arg(long, default_value_t = 8787)]
+        port: u16,
+        /// Optional trusted origin allowed to embed the UI in an iframe (e.g. Paseo)
+        #[arg(long)]
+        allow_embed_origin: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1276,6 +1288,23 @@ pub async fn execute(cli: Cli) -> Result<u8, VeritasError> {
                 }
                 Ok(0)
             }
+        }
+        Command::Ui {
+            host,
+            port,
+            allow_embed_origin,
+        } => {
+            crate::ui::serve(
+                crate::ui::UiConfig {
+                    state_dir: cli.state_dir.clone(),
+                    host,
+                    port,
+                    allow_embed_origin,
+                },
+                cli.json,
+            )
+            .await?;
+            Ok(0)
         }
     }
 }
