@@ -15,6 +15,11 @@ use crate::approval::{
     ApprovalDecisionKind, ApprovalStore, AuthorityPolicySpec, apply_authority_policy,
 };
 use crate::artifact::ArtifactStore;
+use crate::bootstrap::{CompanyPreset, bootstrap_company, render_org_chart};
+use crate::briefing::{
+    BriefingFormat, build_run_briefing, collect_pending_approvals, format_pending_approvals,
+    format_run_briefing,
+};
 use crate::budget::{BudgetLedger, BudgetPolicySpec};
 use crate::cancel::CancelToken;
 use crate::dag::{resolve_agent_name, validate_and_plan};
@@ -24,6 +29,10 @@ use crate::model::{RunStatus, Workflow};
 use crate::okr::{OkrSpec, project_okrs};
 use crate::orchestrator::{Orchestrator, ResumeOptions, RunOptions};
 use crate::org::{CompanySpec, compile_workflow_with_org, validate_company};
+use crate::prompt_coach::{
+    PromptRefinementInput, analyze_prompt, compile_prompt, format_prompt_analysis,
+    lint_workflow_prompts,
+};
 use crate::store::RunStore;
 use crate::work_order::{WorkOrder, WorkOrderStatus, WorkOrderStore};
 
@@ -182,6 +191,107 @@ pub enum Command {
         #[command(subcommand)]
         command: OkrCommand,
     },
+    /// Prompt Coach: 6-dimension rubric linting, selective clarification & structured compilation
+    Prompt {
+        #[command(subcommand)]
+        command: PromptCommand,
+    },
+    /// 1-command Company-as-an-App workspace bootstrap
+    Company {
+        #[command(subcommand)]
+        command: CompanyCommand,
+    },
+    /// Executive Briefing & Pending Approval Dossier (Minimal Explanation Packet)
+    Report {
+        /// Run id, unique prefix, or `latest` (omit with --pending-approvals)
+        run_id: Option<String>,
+        /// Show all pending approval gates across waiting runs
+        #[arg(long)]
+        pending_approvals: bool,
+        /// Output format (terminal or markdown)
+        #[arg(long, value_enum, default_value_t = ReportFormatArg::Terminal)]
+        format: ReportFormatArg,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PromptCommand {
+    /// Lint a raw prompt string or all task prompts in a workflow file
+    Lint {
+        /// Raw prompt text, or path to a workflow file when --workflow is set
+        input: String,
+        /// Treat input as a workflow YAML/TOML/JSON path and lint all task prompts
+        #[arg(long)]
+        workflow: bool,
+        /// Minimum passing score (0-100)
+        #[arg(long, default_value_t = 70)]
+        min_score: u8,
+    },
+    /// Compile a raw prompt into a structured Role-Aware Prompt Contract
+    Refine {
+        /// Raw user prompt
+        prompt: String,
+        /// Clarifying answers as KEY=VALUE (keys: goal, context, constraints, output_format, acceptance_criteria, risk_boundary)
+        #[arg(long = "answer", value_parser = parse_kv)]
+        answers: Vec<(String, String)>,
+        /// Optional company.yaml path to inject role mission & tool boundaries
+        #[arg(long)]
+        org: Option<PathBuf>,
+        /// Role id inside --org company spec
+        #[arg(long)]
+        role: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CompanyCommand {
+    /// Scaffold a pre-validated Company OS workspace (company, authority, budgets, SOP, OKR)
+    Init {
+        /// Target directory to scaffold
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// Company preset template
+        #[arg(long, value_enum, default_value_t = PresetArg::Startup)]
+        preset: PresetArg,
+        /// Custom company display name
+        #[arg(long)]
+        name: Option<String>,
+        /// Overwrite existing files
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum PresetArg {
+    Startup,
+    OpsTeam,
+    Engineering,
+}
+
+impl From<PresetArg> for CompanyPreset {
+    fn from(p: PresetArg) -> Self {
+        match p {
+            PresetArg::Startup => CompanyPreset::Startup,
+            PresetArg::OpsTeam => CompanyPreset::OpsTeam,
+            PresetArg::Engineering => CompanyPreset::Engineering,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ReportFormatArg {
+    Terminal,
+    Markdown,
+}
+
+impl From<ReportFormatArg> for BriefingFormat {
+    fn from(f: ReportFormatArg) -> Self {
+        match f {
+            ReportFormatArg::Terminal => BriefingFormat::Terminal,
+            ReportFormatArg::Markdown => BriefingFormat::Markdown,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -219,6 +329,17 @@ pub enum WorkOrderCommand {
     },
     /// List recorded WorkOrder tickets
     List,
+    /// Execute a WorkOrder in 1 command (auto-binds SOP, org, policy, budget & tracks status)
+    Run {
+        /// WorkOrder ticket id
+        id: String,
+        #[arg(short, long)]
+        concurrency: Option<usize>,
+        #[arg(long)]
+        fail_fast: bool,
+        #[arg(long = "var", value_parser = parse_kv)]
+        vars: Vec<(String, String)>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -231,6 +352,12 @@ pub enum OkrCommand {
 pub enum OrgCommand {
     /// Validate a company.yaml / .toml / .json specification
     Validate { company: PathBuf },
+    /// Render an ASCII Org Chart and optional Approval Authority Matrix
+    Chart {
+        company: PathBuf,
+        #[arg(long)]
+        policy: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -564,6 +691,26 @@ pub async fn execute(cli: Cli) -> Result<u8, VeritasError> {
                     }
                 }
             }
+            OrgCommand::Chart { company, policy } => {
+                let spec = CompanySpec::from_path(&company)?;
+                validate_company(&spec)?;
+                let pol = match policy {
+                    Some(p) => Some(AuthorityPolicySpec::from_path(&p)?),
+                    None => None,
+                };
+                let chart = render_org_chart(&spec, pol.as_ref());
+                if cli.json {
+                    print_json(&serde_json::json!({
+                        "company": spec.metadata,
+                        "departments": spec.departments.len(),
+                        "roles": spec.roles.len(),
+                        "chart": chart,
+                    }));
+                } else {
+                    print!("{chart}");
+                }
+                Ok(0)
+            }
         },
         Command::Artifacts { run_id } => {
             let resolved = store.resolve_run_id(&run_id)?;
@@ -768,15 +915,86 @@ pub async fn execute(cli: Cli) -> Result<u8, VeritasError> {
                     } else {
                         for wo in &list {
                             println!(
-                                "{}\tstatus={}\tsop={}\ttitle={}",
+                                "{}\tstatus={}\trun={}\tsop={}\ttitle={}",
                                 wo.ticket_id,
                                 wo.status.as_str(),
+                                wo.run_id.as_deref().unwrap_or("-"),
                                 wo.sop_path.display(),
                                 wo.title
                             );
                         }
                     }
                     Ok(0)
+                }
+                WorkOrderCommand::Run {
+                    id,
+                    concurrency,
+                    fail_fast,
+                    vars,
+                } => {
+                    let mut wo = wo_store.load(&id)?;
+                    let wf = load_workflow(
+                        &wo.sop_path,
+                        wo.org_path.as_deref(),
+                        wo.policy_path.as_deref(),
+                        wo.budget_path.as_deref(),
+                    )?;
+                    let vars: BTreeMap<String, String> = vars.into_iter().collect();
+                    wo.status = WorkOrderStatus::InProgress;
+                    wo.updated_at = chrono::Utc::now();
+                    wo_store.save(&wo)?;
+
+                    let cancel = CancelToken::new();
+                    spawn_signal_listener(cancel.clone());
+                    let orchestrator = Orchestrator::new(
+                        Arc::new(AgentRegistry::with_defaults()),
+                        Arc::new(store.clone()),
+                    );
+                    let base_working_dir = std::env::current_dir()?;
+                    let state = orchestrator
+                        .run(
+                            &wf,
+                            RunOptions {
+                                vars,
+                                concurrency,
+                                fail_fast: if fail_fast { Some(true) } else { None },
+                                run_id: None,
+                                workflow_path: Some(wo.sop_path.clone()),
+                                base_working_dir,
+                            },
+                            cancel,
+                            None,
+                        )
+                        .await?;
+
+                    wo.run_id = Some(state.run_id.clone());
+                    wo.status = match state.status {
+                        RunStatus::Succeeded => WorkOrderStatus::Completed,
+                        RunStatus::WaitingApproval => WorkOrderStatus::WaitingApproval,
+                        RunStatus::Failed | RunStatus::Cancelled => WorkOrderStatus::Failed,
+                        RunStatus::Pending | RunStatus::Running => WorkOrderStatus::InProgress,
+                    };
+                    wo.updated_at = chrono::Utc::now();
+                    wo_store.save(&wo)?;
+
+                    let briefing = build_run_briefing(&store, &state.run_id)?;
+                    if cli.json {
+                        print_json(&serde_json::json!({
+                            "work_order": wo,
+                            "briefing": briefing,
+                        }));
+                    } else {
+                        println!(
+                            "WorkOrder '{}' -> status={}\n",
+                            wo.ticket_id,
+                            wo.status.as_str()
+                        );
+                        print!(
+                            "{}",
+                            format_run_briefing(&briefing, BriefingFormat::Terminal)
+                        );
+                    }
+                    Ok(exit_code_for(state.status))
                 }
             }
         }
@@ -819,6 +1037,138 @@ pub async fn execute(cli: Cli) -> Result<u8, VeritasError> {
                 Ok(0)
             }
         },
+        Command::Prompt { command } => match command {
+            PromptCommand::Lint {
+                input,
+                workflow,
+                min_score,
+            } => {
+                if workflow {
+                    let wf = Workflow::from_path(Path::new(&input))?;
+                    let report = lint_workflow_prompts(&wf, min_score);
+                    if cli.json {
+                        print_json(&serde_json::to_value(&report).expect("serializable"));
+                    } else {
+                        println!(
+                            "Workflow Prompt Lint '{}'  checked={}  avg_score={:.1}  failing={} (threshold={})",
+                            report.workflow_name,
+                            report.total_tasks_checked,
+                            report.average_score,
+                            report.failing_tasks,
+                            report.min_score_threshold
+                        );
+                        for t in &report.tasks {
+                            println!(
+                                "  - {:<22} score={:>3}/100 ({}) ready={} missing=[{}]",
+                                t.task_id,
+                                t.score,
+                                t.grade,
+                                t.ready,
+                                t.missing_dimensions.join(", ")
+                            );
+                        }
+                    }
+                    Ok(if report.failing_tasks == 0 { 0 } else { 1 })
+                } else {
+                    let analysis = analyze_prompt(&input);
+                    let passed = analysis.score >= min_score && analysis.vague_terms.is_empty();
+                    if cli.json {
+                        print_json(&serde_json::to_value(&analysis).expect("serializable"));
+                    } else {
+                        print!("{}", format_prompt_analysis(&analysis));
+                    }
+                    Ok(if passed { 0 } else { 1 })
+                }
+            }
+            PromptCommand::Refine {
+                prompt,
+                answers,
+                org,
+                role,
+            } => {
+                let mut req = PromptRefinementInput {
+                    raw_prompt: prompt,
+                    answers: answers.into_iter().collect(),
+                    ..Default::default()
+                };
+                if let (Some(org_path), Some(role_id)) = (org, role) {
+                    let company = CompanySpec::from_path(&org_path)?;
+                    validate_company(&company)?;
+                    let spec = company.roles.get(&role_id).ok_or_else(|| {
+                        VeritasError::Validation(ValidationError::InvalidOrg(format!(
+                            "role '{role_id}' not found in {}",
+                            org_path.display()
+                        )))
+                    })?;
+                    req = req.with_role(&role_id, spec);
+                }
+                let compiled = compile_prompt(&req);
+                if cli.json {
+                    print_json(&serde_json::to_value(&compiled).expect("serializable"));
+                } else {
+                    println!(
+                        "Prompt Refined: {}/100 -> {}/100 (Grade {})\n",
+                        compiled.before_score, compiled.after_score, compiled.analysis_after.grade
+                    );
+                    println!("{}", compiled.structured_prompt);
+                }
+                Ok(0)
+            }
+        },
+        Command::Company { command } => match command {
+            CompanyCommand::Init {
+                dir,
+                preset,
+                name,
+                force,
+            } => {
+                let res = bootstrap_company(&dir, preset.into(), name.as_deref(), force)?;
+                if cli.json {
+                    print_json(&serde_json::to_value(&res).expect("serializable"));
+                } else {
+                    println!(
+                        "Bootstrapped Company '{}' (preset={}, validated={}) in {}:",
+                        res.company_name,
+                        res.preset.as_str(),
+                        res.validated,
+                        res.output_dir.display()
+                    );
+                    for f in &res.files {
+                        println!("  - {}", f.display());
+                    }
+                    println!(
+                        "\nNext:\n  veritas org chart {0}/company.yaml --policy {0}/authority.toml\n  veritas prompt lint {0}/sop-feature.yaml --workflow",
+                        res.output_dir.display()
+                    );
+                }
+                Ok(0)
+            }
+        },
+        Command::Report {
+            run_id,
+            pending_approvals,
+            format,
+        } => {
+            let fmt: BriefingFormat = format.into();
+            if pending_approvals {
+                let items = collect_pending_approvals(&store)?;
+                if cli.json {
+                    print_json(&serde_json::json!({ "pending_approvals": items }));
+                } else {
+                    print!("{}", format_pending_approvals(&items, fmt));
+                }
+                Ok(0)
+            } else {
+                let target = run_id.unwrap_or_else(|| "latest".to_string());
+                let briefing = build_run_briefing(&store, &target)?;
+                if cli.json {
+                    print_json(&serde_json::to_value(&briefing).expect("serializable"));
+                } else {
+                    print!("{}", format_run_briefing(&briefing, fmt));
+                }
+                Ok(0)
+            }
+        }
     }
 }
 
