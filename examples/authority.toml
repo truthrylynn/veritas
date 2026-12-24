@@ -1,0 +1,25 @@
+# Veritas Ops 전결 규정 (Approval Authority Matrix)
+version = "1"
+
+[[rules]]
+id = "tier0-auto-readonly"
+risk_level = "low"
+max_estimated_cost_usd = 5.0
+mode = "auto_approve"
+
+[[rules]]
+id = "tier1-architecture-review"
+risk_level = "medium"
+max_estimated_cost_usd = 50.0
+mode = "human_approval"
+approver_groups = ["human:eng-leads"]
+quorum = 1
+timeout_secs = 14400
+
+[[rules]]
+id = "tier2-prod-release"
+risk_level = "high"
+mode = "human_approval"
+approver_groups = ["human:exec-board", "human:eng-leads"]
+quorum = 2
+timeout_secs = 86400

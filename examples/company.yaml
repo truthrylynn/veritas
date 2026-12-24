@@ -1,0 +1,67 @@
+api_version: "org.veritas/v1"
+kind: Company
+metadata:
+  id: "veritas-ops"
+  name: "Veritas Ops"
+  timezone: "Asia/Seoul"
+  currency: "USD"
+
+humans:
+  groups:
+    exec-board:
+      members: ["ceo@veritas.local"]
+    eng-leads:
+      members: ["lead@veritas.local"]
+
+departments:
+  - id: "dept-engineering"
+    name: "Product Engineering"
+    cost_center: "CC-100"
+    lead: "human:eng-leads"
+    reports_to: "human:exec-board"
+    monthly_budget_usd: 1500.0
+    teams:
+      - id: "team-core"
+        topology: "stream_aligned"
+        bounded_context: "veritas-engine"
+        roles: ["role-architect", "role-engineer"]
+      - id: "team-infra"
+        topology: "platform"
+        bounded_context: "ci-and-ops"
+        roles: ["role-infra"]
+
+roles:
+  role-architect:
+    title: "Staff Architect (설기)"
+    department: "dept-engineering"
+    mission: "요구사항을 분석하고 변경 설계서(RFC)를 작성한다."
+    agent_binding:
+      type: "mock"
+      output: '{"rfc":"RFC-001","status":"approved-draft"}'
+    permissions:
+      tools: ["repo.read", "docs.search"]
+      denied_tools: ["prod.deploy"]
+      max_cost_per_task_usd: 1.50
+
+  role-engineer:
+    title: "Senior Engineer (요시)"
+    department: "dept-engineering"
+    mission: "설계서(RFC)를 구현하고 성능을 검증한다."
+    agent_binding:
+      type: "process"
+      command: "sh"
+      args: ["-c", "echo \"implemented from $VERITAS_ROLE_ID ($VERITAS_DEPT_ID): {{artifacts.rfc_doc.content}}\""]
+    permissions:
+      tools: ["repo.read", "repo.write_branch", "cargo.test"]
+      denied_tools: ["prod.deploy"]
+
+  role-infra:
+    title: "Infra & CI Engineer (테오)"
+    department: "dept-engineering"
+    mission: "구현 산출물의 해시와 검증 상태를 기록한다."
+    agent_binding:
+      type: "process"
+      command: "sh"
+      args: ["-c", "echo \"verified rfc={{artifacts.rfc_doc.sha256}} impl={{artifacts.impl_report.path}}\""]
+    permissions:
+      tools: ["ci.run", "repo.read"]

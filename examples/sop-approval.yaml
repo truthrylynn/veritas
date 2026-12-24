@@ -1,0 +1,35 @@
+version: "2"
+name: "sop-release-with-approval"
+description: "Veritas Ops Tier 0 자동전결 + Tier 1 인간 결재 게이트 예제"
+owner_department: "dept-engineering"
+
+tasks:
+  - id: "draft_rfc"
+    role: "role-architect"
+    raci:
+      responsible: ["role:role-architect"]
+      accountable: "human:eng-leads"
+    produces:
+      - name: "rfc_doc"
+        media_type: "application/json"
+
+  - id: "lint_auto_gate"
+    kind: "approval_gate"
+    depends_on: ["draft_rfc"]
+    policy_ref: "tier0-auto-readonly"
+
+  - id: "rfc_review_gate"
+    kind: "approval_gate"
+    depends_on: ["lint_auto_gate"]
+    policy_ref: "tier1-architecture-review"
+    approval_summary: "RFC 승인 요청 (sha256={{artifacts.rfc_doc.sha256}})"
+
+  - id: "implement"
+    role: "role-engineer"
+    depends_on: ["rfc_review_gate"]
+    raci:
+      responsible: ["role:role-engineer"]
+      accountable: "human:eng-leads"
+    produces:
+      - name: "impl_report"
+        media_type: "text/plain"

@@ -40,7 +40,7 @@ impl VeritasError {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ValidationError {
-    #[error("unsupported workflow version '{0}' (expected '1')")]
+    #[error("unsupported workflow version '{0}' (expected '1' or '2')")]
     UnsupportedVersion(String),
     #[error("workflow must contain at least one task")]
     EmptyTasks,
@@ -84,6 +84,22 @@ pub enum ValidationError {
     UnsupportedFormat { path: PathBuf, extension: String },
     #[error("cannot resume run '{run_id}': {reason}")]
     CannotResume { run_id: String, reason: String },
+    #[error("invalid org definition: {0}")]
+    InvalidOrg(String),
+    #[error("invalid authority policy: {0}")]
+    InvalidPolicy(String),
+    #[error("duplicate artifact name '{name}' produced by task '{task_id}'")]
+    DuplicateArtifactName { task_id: String, name: String },
+    #[error("task '{task_id}' references unknown artifact '{artifact}'")]
+    UnknownArtifactRef { task_id: String, artifact: String },
+    #[error(
+        "task '{task_id}' references artifact '{artifact}' produced by '{producer}', which is not an upstream dependency"
+    )]
+    NonAncestorArtifactRef {
+        task_id: String,
+        artifact: String,
+        producer: String,
+    },
     #[error("multiple validation errors:\n{}", .0.iter().map(|e| format!("  - {e}")).collect::<Vec<_>>().join("\n"))]
     Multiple(Vec<ValidationError>),
 }
@@ -104,6 +120,8 @@ pub enum TemplateError {
     TaskOutputNotJson { task_id: String, path: String },
     #[error("json path '{path}' not found in output of task '{task_id}'")]
     JsonPathNotFound { task_id: String, path: String },
+    #[error("missing artifact '{0}'")]
+    MissingArtifact(String),
 }
 
 #[derive(Debug, thiserror::Error)]

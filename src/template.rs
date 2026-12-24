@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::artifact::ArtifactRef;
 use crate::error::TemplateError;
 use crate::model::{TaskId, TaskOutput};
 
@@ -14,6 +15,9 @@ enum Expr {
     TaskOutput(String),
     TaskJson { task_id: String, path: Vec<String> },
     TaskExitCode(String),
+    ArtifactPath(String),
+    ArtifactSha256(String),
+    ArtifactContent(String),
     Prompt,
 }
 
@@ -28,6 +32,7 @@ enum Segment {
 pub struct TemplateRefs {
     pub tasks: Vec<TaskId>,
     pub vars: Vec<String>,
+    pub artifacts: Vec<String>,
 }
 
 pub struct TemplateContext<'a> {
@@ -36,6 +41,7 @@ pub struct TemplateContext<'a> {
     pub task_id: &'a str,
     pub vars: &'a BTreeMap<String, String>,
     pub upstream: &'a BTreeMap<TaskId, TaskOutput>,
+    pub artifacts: &'a BTreeMap<String, ArtifactRef>,
 }
 
 fn parse_expr(raw: &str) -> Result<Expr, TemplateError> {
@@ -79,6 +85,21 @@ fn parse_expr(raw: &str) -> Result<Expr, TemplateError> {
                     path,
                 })
             }
+            _ => Err(unknown()),
+        };
+    }
+    if let Some(rest) = e.strip_prefix("artifacts.") {
+        let mut parts = rest.splitn(3, '.');
+        let name = parts.next().unwrap_or("");
+        let field = parts.next();
+        let tail = parts.next();
+        if name.is_empty() || tail.is_some() {
+            return Err(unknown());
+        }
+        return match field {
+            Some("path") => Ok(Expr::ArtifactPath(name.to_string())),
+            Some("sha256") => Ok(Expr::ArtifactSha256(name.to_string())),
+            Some("content") => Ok(Expr::ArtifactContent(name.to_string())),
             _ => Err(unknown()),
         };
     }
@@ -127,6 +148,11 @@ pub fn analyze_template(
                 if !refs.tasks.contains(&id) =>
             {
                 refs.tasks.push(id)
+            }
+            Expr::ArtifactPath(name) | Expr::ArtifactSha256(name) | Expr::ArtifactContent(name)
+                if !refs.artifacts.contains(&name) =>
+            {
+                refs.artifacts.push(name)
             }
             _ => {}
         }
@@ -205,6 +231,29 @@ pub fn render_template(input: &str, ctx: &TemplateContext<'_>) -> Result<String,
                         other => out.push_str(&other.to_string()),
                     }
                 }
+                Expr::ArtifactPath(name) => {
+                    let a = ctx
+                        .artifacts
+                        .get(&name)
+                        .ok_or_else(|| TemplateError::MissingArtifact(name.clone()))?;
+                    out.push_str(&a.blob_path.display().to_string());
+                }
+                Expr::ArtifactSha256(name) => {
+                    let a = ctx
+                        .artifacts
+                        .get(&name)
+                        .ok_or_else(|| TemplateError::MissingArtifact(name.clone()))?;
+                    out.push_str(&a.sha256);
+                }
+                Expr::ArtifactContent(name) => {
+                    let a = ctx
+                        .artifacts
+                        .get(&name)
+                        .ok_or_else(|| TemplateError::MissingArtifact(name.clone()))?;
+                    let text = std::fs::read_to_string(&a.blob_path)
+                        .map_err(|_| TemplateError::MissingArtifact(name.clone()))?;
+                    out.push_str(text.trim_end_matches(['\r', '\n']));
+                }
             },
         }
     }
@@ -242,12 +291,14 @@ mod tests {
     fn render(s: &str) -> Result<String, TemplateError> {
         let vars: BTreeMap<String, String> = [("topic".to_string(), "veritas".to_string())].into();
         let up = upstream();
+        let artifacts = BTreeMap::new();
         let ctx = TemplateContext {
             workflow_name: "wf",
             run_id: "r1",
             task_id: "t1",
             vars: &vars,
             upstream: &up,
+            artifacts: &artifacts,
         };
         render_template(s, &ctx)
     }

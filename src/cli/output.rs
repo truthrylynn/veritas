@@ -258,6 +258,53 @@ pub fn format_event_line(e: &EventEnvelope) -> String {
         }
         RunEvent::TaskSkipped { task_id, reason } => format!("[{task_id}] skipped: {reason}"),
         RunEvent::TaskCancelled { task_id, reason } => format!("[{task_id}] cancelled: {reason}"),
+        RunEvent::ApprovalRequested {
+            task_id,
+            policy_id,
+            packet_hash,
+            required_quorum,
+        } => format!(
+            "[{task_id}] waiting approval (policy={} quorum={required_quorum} hash={})",
+            policy_id.as_deref().unwrap_or("default"),
+            &packet_hash[..12.min(packet_hash.len())]
+        ),
+        RunEvent::ApprovalDecided {
+            task_id,
+            actor,
+            decision,
+            quorum_met,
+            ..
+        } => format!("[{task_id}] approval {decision} by {actor} (quorum_met={quorum_met})"),
+        RunEvent::RunSuspended {
+            reason,
+            waiting_tasks,
+        } => format!(
+            "run suspended: {reason} (waiting: {})",
+            waiting_tasks.join(", ")
+        ),
+        RunEvent::BudgetWarning {
+            department_id,
+            spent_usd,
+            cap_usd,
+            ratio,
+        } => format!(
+            "budget warning [{department_id}]: ${spent_usd:.4} / ${cap_usd:.2} ({:.0}%)",
+            ratio * 100.0
+        ),
+        RunEvent::BudgetBlocked {
+            task_id,
+            department_id,
+            reason,
+        } => format!("[{task_id}] BUDGET BLOCKED [{department_id}]: {reason}"),
+        RunEvent::CostRecorded {
+            task_id,
+            department_id,
+            tokens_in,
+            tokens_out,
+            cost_usd,
+        } => format!(
+            "[{task_id}] cost recorded [{department_id}]: ${cost_usd:.4} (in={tokens_in} out={tokens_out})"
+        ),
     };
     format!("{:>4} {} {body}", e.seq, e.timestamp.format("%H:%M:%S%.3f"))
 }

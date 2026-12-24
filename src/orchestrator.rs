@@ -10,13 +10,17 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinSet;
 
 use crate::agent::{AgentRegistry, AgentRequest, AgentResponse, detect_json};
+use crate::approval::{ApprovalDecisionKind, ApprovalRecord, ApprovalStatus, ApprovalStore};
+use crate::artifact::{ArtifactRef, ArtifactStore};
+use crate::budget::{BudgetCheckOutcome, BudgetLedger, CostEntry};
 use crate::cancel::CancelToken;
 use crate::dag::{ExecutionPlan, resolve_agent_name, validate_and_plan};
 use crate::error::{AgentError, TemplateError, ValidationError, VeritasError};
+use crate::eval::{EvalRecord, EvalStore};
 use crate::event::{EventBus, EventEnvelope, EventSink, RunEvent};
 use crate::model::{
     AgentConfig, AttemptRecord, OutputMode, RetryCondition, RetryPolicy, RunId, RunState,
-    RunStatus, TaskId, TaskOutput, TaskState, TaskStatus, Workflow, generate_run_id,
+    RunStatus, TaskId, TaskKind, TaskOutput, TaskState, TaskStatus, Workflow, generate_run_id,
 };
 use crate::store::RunStore;
 use crate::template::{TemplateContext, render_template};
@@ -312,12 +316,17 @@ struct Engine {
     base_dir: PathBuf,
     registry: Arc<AgentRegistry>,
     store: Arc<RunStore>,
+    artifact_store: ArtifactStore,
+    approval_store: ApprovalStore,
+    budget_ledger: BudgetLedger,
+    eval_store: EvalStore,
     bus: Arc<EventBus>,
     plan: ExecutionPlan,
     state: RunState,
     remaining: HashMap<TaskId, usize>,
     ready: VecDeque<TaskId>,
     outputs: HashMap<TaskId, TaskOutput>,
+    artifacts: BTreeMap<String, ArtifactRef>,
     running_ids: HashMap<tokio::task::Id, TaskId>,
     cancelling: bool,
     fail_fast_reason: Option<String>,
@@ -385,6 +394,161 @@ impl Engine {
             .iter()
             .filter_map(|a| self.outputs.get(a).map(|o| (a.clone(), o.clone())))
             .collect();
+
+        if self.plan.task_map[&id].kind == TaskKind::ApprovalGate {
+            drop(permit);
+            let spec = self.plan.task_map[&id].clone();
+            let now = Utc::now();
+            if spec.auto_approve {
+                let t = self.task_mut(&id);
+                t.status = TaskStatus::Succeeded;
+                t.started_at = Some(now);
+                t.finished_at = Some(now);
+                t.duration_ms = Some(0);
+                t.exit_code = Some(0);
+                t.output_preview = Some("auto-approved".into());
+                self.save()?;
+                self.emit(RunEvent::TaskSucceeded {
+                    task_id: id.clone(),
+                    attempt: 1,
+                    exit_code: 0,
+                    duration_ms: 0,
+                })?;
+                self.outputs.insert(
+                    id.clone(),
+                    TaskOutput {
+                        output: "auto-approved".into(),
+                        stderr: String::new(),
+                        json_output: None,
+                        exit_code: 0,
+                    },
+                );
+                self.release_dependents(&id)?;
+                return Ok(());
+            }
+
+            let ctx = TemplateContext {
+                workflow_name: &self.workflow.name,
+                run_id: &self.state.run_id,
+                task_id: &id,
+                vars: &self.vars,
+                upstream: &upstream,
+                artifacts: &self.artifacts,
+            };
+            let summary = match &spec.approval_summary {
+                Some(tmpl) => render_template(tmpl, &ctx)?,
+                None => format!("Approval required for gate '{id}'"),
+            };
+            let packet_payload = serde_json::json!({
+                "run_id": self.state.run_id,
+                "workflow_name": self.workflow.name,
+                "task_id": id,
+                "policy_id": spec.policy_ref,
+                "summary": summary,
+                "artifacts": self.artifacts,
+            });
+            let record = ApprovalRecord::new(
+                &self.state.run_id,
+                &id,
+                spec.policy_ref.clone(),
+                summary.clone(),
+                spec.approver_groups.clone(),
+                spec.approval_quorum.unwrap_or(1),
+                &packet_payload,
+            );
+            self.approval_store.save(&record)?;
+            {
+                let t = self.task_mut(&id);
+                t.status = TaskStatus::WaitingApproval;
+                t.started_at = Some(now);
+                t.skip_reason = Some(summary);
+            }
+            self.save()?;
+            self.emit(RunEvent::ApprovalRequested {
+                task_id: id,
+                policy_id: record.policy_id,
+                packet_hash: record.packet_hash,
+                required_quorum: record.required_quorum,
+            })?;
+            return Ok(());
+        }
+
+        // Pre-flight department budget guard.
+        if let Some(ref policy) = self.workflow.budget_policy {
+            let spec = &self.plan.task_map[&id];
+            let dept_id = spec
+                .env
+                .get("VERITAS_DEPT_ID")
+                .cloned()
+                .or_else(|| self.workflow.owner_department.clone());
+            if let Some(dept) = dept_id {
+                let est = spec.estimated_cost_usd.unwrap_or(0.0);
+                match self.budget_ledger.check_preflight(
+                    policy,
+                    &dept,
+                    &self.state.run_id,
+                    est,
+                    Utc::now(),
+                )? {
+                    BudgetCheckOutcome::Ok => {}
+                    BudgetCheckOutcome::SoftLimitWarning {
+                        department_id,
+                        spent_usd,
+                        cap_usd,
+                        ratio,
+                    } => {
+                        self.emit(RunEvent::BudgetWarning {
+                            department_id,
+                            spent_usd,
+                            cap_usd,
+                            ratio,
+                        })?;
+                    }
+                    BudgetCheckOutcome::HardLimitExceeded {
+                        department_id,
+                        reason,
+                    } => {
+                        drop(permit);
+                        let now = Utc::now();
+                        let allow_failure = self.state.tasks[&id].allow_failure;
+                        let err_msg = format!("budget blocked [{department_id}]: {reason}");
+                        {
+                            let t = self.task_mut(&id);
+                            t.status = TaskStatus::Failed;
+                            t.started_at = Some(now);
+                            t.finished_at = Some(now);
+                            t.duration_ms = Some(0);
+                            t.error = Some(err_msg.clone());
+                        }
+                        self.save()?;
+                        self.emit(RunEvent::BudgetBlocked {
+                            task_id: id.clone(),
+                            department_id,
+                            reason,
+                        })?;
+                        self.emit(RunEvent::TaskFailed {
+                            task_id: id.clone(),
+                            attempts: 0,
+                            error: err_msg.clone(),
+                            allow_failure,
+                        })?;
+                        if allow_failure {
+                            self.release_dependents(&id)?;
+                        } else {
+                            self.skip_descendants(&id)?;
+                            if self.state.fail_fast {
+                                self.fail_fast_reason =
+                                    Some(format!("fail-fast triggered by task '{id}'"));
+                                cancel.cancel();
+                                self.begin_cancel(&format!("fail-fast triggered by task '{id}'"))?;
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
         let job = self
             .build_job(&id, upstream)
             .map_err(|e| (id.clone(), e.to_string()));
@@ -420,6 +584,7 @@ impl Engine {
             task_id: id,
             vars: &self.vars,
             upstream: &upstream,
+            artifacts: &self.artifacts,
         };
         let render = |s: &String| render_template(s, &ctx);
 
@@ -597,12 +762,79 @@ impl Engine {
                 self.outputs.insert(
                     id.clone(),
                     TaskOutput {
-                        output: resp.output,
+                        output: resp.output.clone(),
                         stderr: resp.stderr,
                         json_output: resp.json_output,
                         exit_code: resp.exit_code,
                     },
                 );
+                let produces = self.plan.task_map[&id].produces.clone();
+                for art_spec in &produces {
+                    let art_ref =
+                        self.artifact_store
+                            .put(&run_id, &id, art_spec, resp.output.as_bytes())?;
+                    self.artifacts.insert(art_spec.name.clone(), art_ref);
+                }
+                let spec = &self.plan.task_map[&id];
+                let tokens_in = resp
+                    .metadata
+                    .get("tokens_in")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let tokens_out = resp
+                    .metadata
+                    .get("tokens_out")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let cost_usd = resp
+                    .metadata
+                    .get("cost_usd")
+                    .and_then(|v| v.as_f64())
+                    .or(spec.estimated_cost_usd)
+                    .unwrap_or(0.0);
+                let dept_id = spec
+                    .env
+                    .get("VERITAS_DEPT_ID")
+                    .cloned()
+                    .or_else(|| self.workflow.owner_department.clone());
+                let role_id = spec
+                    .role
+                    .clone()
+                    .or_else(|| spec.env.get("VERITAS_ROLE_ID").cloned())
+                    .unwrap_or_else(|| self.state.tasks[&id].agent.clone());
+                if let Some(ref dept) = dept_id
+                    && (cost_usd > 0.0 || tokens_in > 0 || tokens_out > 0)
+                {
+                    self.budget_ledger.record(&CostEntry {
+                        timestamp: Utc::now(),
+                        department_id: dept.clone(),
+                        run_id: run_id.clone(),
+                        task_id: id.clone(),
+                        role_id: role_id.clone(),
+                        tokens_in,
+                        tokens_out,
+                        cost_usd,
+                    })?;
+                    self.emit(RunEvent::CostRecorded {
+                        task_id: id.clone(),
+                        department_id: dept.clone(),
+                        tokens_in,
+                        tokens_out,
+                        cost_usd,
+                    })?;
+                }
+                self.eval_store.record(&EvalRecord {
+                    timestamp: Utc::now(),
+                    run_id: run_id.clone(),
+                    task_id: id.clone(),
+                    role_id,
+                    department_id: dept_id,
+                    succeeded: true,
+                    attempts: attempts_n.max(1),
+                    duration_ms,
+                    cost_usd,
+                    score: EvalRecord::compute_score(true, attempts_n.max(1)),
+                })?;
                 self.release_dependents(&id)?;
             }
             TaskOutcome::Failed {
@@ -774,6 +1006,26 @@ impl Engine {
             self.begin_cancel("cancellation requested")?;
         }
 
+        // If any approval gates are awaiting human decision, suspend gracefully without skipping pending descendants.
+        let waiting_tasks: Vec<TaskId> = self
+            .state
+            .task_order
+            .iter()
+            .filter(|i| self.state.tasks[*i].status == TaskStatus::WaitingApproval)
+            .cloned()
+            .collect();
+        if !waiting_tasks.is_empty() && !self.cancelling {
+            let duration_ms = prior_duration_ms.saturating_add(clock.elapsed().as_millis() as u64);
+            self.state.status = RunStatus::WaitingApproval;
+            self.state.duration_ms = Some(duration_ms);
+            self.save()?;
+            self.emit(RunEvent::RunSuspended {
+                reason: "waiting for human approval".into(),
+                waiting_tasks,
+            })?;
+            return Ok(self.state);
+        }
+
         // Sweep tasks that never ran.
         let leftover: Vec<TaskId> = self
             .state
@@ -838,6 +1090,64 @@ impl Orchestrator {
         Self { registry, store }
     }
 
+    /// Records an approval or rejection decision on a suspended `ApprovalGate` task.
+    pub fn decide_approval(
+        &self,
+        run_id_or_prefix: &str,
+        gate_id: &str,
+        actor: &str,
+        decision: ApprovalDecisionKind,
+        comment: Option<String>,
+    ) -> Result<ApprovalRecord, VeritasError> {
+        let run_id = self.store.resolve_run_id(run_id_or_prefix)?;
+        let approval_store = ApprovalStore::new(self.store.root_dir());
+        let mut record = approval_store.load(&run_id, gate_id)?;
+        let quorum_met = record.apply_decision(actor, decision, comment.clone())?;
+        approval_store.save(&record)?;
+
+        let last_seq = self
+            .store
+            .load_events(&run_id)?
+            .last()
+            .map(|e| e.seq)
+            .unwrap_or(0);
+        let sink: Arc<dyn EventSink> = self.store.clone();
+        let bus = EventBus::with_initial_seq(run_id.clone(), Some(sink), last_seq);
+        bus.publish(RunEvent::ApprovalDecided {
+            task_id: gate_id.to_string(),
+            actor: actor.to_string(),
+            decision: decision.as_str().to_string(),
+            comment: comment.clone(),
+            quorum_met,
+        })?;
+
+        let mut state = self.store.load_state(&run_id)?;
+        if let Some(t) = state.tasks.get_mut(gate_id) {
+            match record.status {
+                ApprovalStatus::Approved => {
+                    t.status = TaskStatus::Succeeded;
+                    t.finished_at = Some(Utc::now());
+                    t.exit_code = Some(0);
+                    t.skip_reason = None;
+                    t.output_preview = Some(format!("approved by {actor}"));
+                }
+                ApprovalStatus::Rejected => {
+                    t.status = TaskStatus::Failed;
+                    t.finished_at = Some(Utc::now());
+                    t.skip_reason = None;
+                    t.error = Some(match comment {
+                        Some(c) if !c.is_empty() => format!("rejected by {actor}: {c}"),
+                        _ => format!("rejected by {actor}"),
+                    });
+                }
+                ApprovalStatus::Pending => {}
+            }
+            self.store.save_state(&state)?;
+        }
+
+        Ok(record)
+    }
+
     pub async fn resume(
         &self,
         run_id_or_prefix: &str,
@@ -883,36 +1193,69 @@ impl Orchestrator {
         let mut tasks = BTreeMap::new();
         let mut succeeded_set: HashSet<TaskId> = HashSet::new();
 
+        let approval_store = ApprovalStore::new(self.store.root_dir());
+        let approvals = approval_store.load_all(&run_id)?;
+
         for id in &plan.topological_order {
             let spec = &plan.task_map[id];
-            let agent = resolve_agent_name(&workflow, spec).unwrap_or_default();
+            let agent = if spec.kind == TaskKind::ApprovalGate {
+                "approval_gate"
+            } else {
+                resolve_agent_name(&workflow, spec).unwrap_or_default()
+            };
             if let Some(prev_task) = prev_state.tasks.get(id)
                 && prev_task.status == TaskStatus::Succeeded
             {
-                let (stdout, stderr) = self.store.load_task_output(&run_id, id)?;
-                let output_mode = workflow
-                    .agents
-                    .get(agent)
-                    .map(AgentConfig::output_mode)
-                    .unwrap_or(OutputMode::Text);
-                let json_output = match output_mode {
-                    OutputMode::Json => Some(serde_json::from_str(&stdout).map_err(|e| {
-                        VeritasError::Agent(AgentError::InvalidOutput(format!(
-                            "stored output for task '{id}' is not valid JSON: {e}"
-                        )))
-                    })?),
-                    OutputMode::Text => detect_json(&stdout),
-                };
-                outputs.insert(
-                    id.clone(),
-                    TaskOutput {
-                        output: stdout,
-                        stderr,
-                        json_output,
-                        exit_code: prev_task.exit_code.unwrap_or(0),
-                    },
-                );
+                if spec.kind == TaskKind::ApprovalGate {
+                    outputs.insert(
+                        id.clone(),
+                        TaskOutput {
+                            output: prev_task
+                                .output_preview
+                                .clone()
+                                .unwrap_or_else(|| "approved".into()),
+                            stderr: String::new(),
+                            json_output: None,
+                            exit_code: 0,
+                        },
+                    );
+                } else {
+                    let (stdout, stderr) = self.store.load_task_output(&run_id, id)?;
+                    let output_mode = workflow
+                        .agents
+                        .get(agent)
+                        .map(AgentConfig::output_mode)
+                        .unwrap_or(OutputMode::Text);
+                    let json_output = match output_mode {
+                        OutputMode::Json => Some(serde_json::from_str(&stdout).map_err(|e| {
+                            VeritasError::Agent(AgentError::InvalidOutput(format!(
+                                "stored output for task '{id}' is not valid JSON: {e}"
+                            )))
+                        })?),
+                        OutputMode::Text => detect_json(&stdout),
+                    };
+                    outputs.insert(
+                        id.clone(),
+                        TaskOutput {
+                            output: stdout,
+                            stderr,
+                            json_output,
+                            exit_code: prev_task.exit_code.unwrap_or(0),
+                        },
+                    );
+                }
                 succeeded_set.insert(id.clone());
+                tasks.insert(id.clone(), prev_task.clone());
+            } else if let Some(prev_task) = prev_state.tasks.get(id)
+                && prev_task.status == TaskStatus::WaitingApproval
+            {
+                tasks.insert(id.clone(), prev_task.clone());
+            } else if spec.kind == TaskKind::ApprovalGate
+                && approvals
+                    .get(id)
+                    .is_some_and(|a| a.status == ApprovalStatus::Rejected)
+                && let Some(prev_task) = prev_state.tasks.get(id)
+            {
                 tasks.insert(id.clone(), prev_task.clone());
             } else {
                 tasks.insert(id.clone(), TaskState::new(id, agent, spec.allow_failure));
@@ -968,18 +1311,28 @@ impl Orchestrator {
         let reused_tasks = succeeded_set.len();
         let remaining_tasks = total_tasks.saturating_sub(reused_tasks);
 
+        let artifact_store = ArtifactStore::new(self.store.root_dir());
+        let artifacts = artifact_store.load_run_index(&run_id)?;
+        let budget_ledger = BudgetLedger::new(self.store.root_dir());
+        let eval_store = EvalStore::new(self.store.root_dir());
+
         let eng = Engine {
             workflow,
             vars,
             base_dir,
             registry: self.registry.clone(),
             store: self.store.clone(),
+            artifact_store,
+            approval_store,
+            budget_ledger,
+            eval_store,
             bus: Arc::new(bus),
             plan,
             state,
             remaining,
             ready: VecDeque::new(),
             outputs,
+            artifacts,
             running_ids: HashMap::new(),
             cancelling: false,
             fail_fast_reason: None,
@@ -1025,7 +1378,11 @@ impl Orchestrator {
         let mut tasks = BTreeMap::new();
         for id in &plan.topological_order {
             let spec = &plan.task_map[id];
-            let agent = resolve_agent_name(workflow, spec).unwrap_or_default();
+            let agent = if spec.kind == TaskKind::ApprovalGate {
+                "approval_gate"
+            } else {
+                resolve_agent_name(workflow, spec).unwrap_or_default()
+            };
             tasks.insert(id.clone(), TaskState::new(id, agent, spec.allow_failure));
         }
         let state = RunState {
@@ -1054,18 +1411,27 @@ impl Orchestrator {
             .iter()
             .map(|(k, v)| (k.clone(), v.len()))
             .collect();
+        let artifact_store = ArtifactStore::new(self.store.root_dir());
+        let approval_store = ApprovalStore::new(self.store.root_dir());
+        let budget_ledger = BudgetLedger::new(self.store.root_dir());
+        let eval_store = EvalStore::new(self.store.root_dir());
         let mut eng = Engine {
             workflow: workflow.clone(),
             vars,
             base_dir: options.base_working_dir.clone(),
             registry: self.registry.clone(),
             store: self.store.clone(),
+            artifact_store,
+            approval_store,
+            budget_ledger,
+            eval_store,
             bus: Arc::new(bus),
             plan,
             state,
             remaining,
             ready: VecDeque::new(),
             outputs: HashMap::new(),
+            artifacts: BTreeMap::new(),
             running_ids: HashMap::new(),
             cancelling: false,
             fail_fast_reason: None,

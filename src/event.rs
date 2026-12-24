@@ -81,6 +81,41 @@ pub enum RunEvent {
         task_id: TaskId,
         reason: String,
     },
+    ApprovalRequested {
+        task_id: TaskId,
+        policy_id: Option<String>,
+        packet_hash: String,
+        required_quorum: u32,
+    },
+    ApprovalDecided {
+        task_id: TaskId,
+        actor: String,
+        decision: String,
+        comment: Option<String>,
+        quorum_met: bool,
+    },
+    RunSuspended {
+        reason: String,
+        waiting_tasks: Vec<TaskId>,
+    },
+    BudgetWarning {
+        department_id: String,
+        spent_usd: f64,
+        cap_usd: f64,
+        ratio: f64,
+    },
+    BudgetBlocked {
+        task_id: TaskId,
+        department_id: String,
+        reason: String,
+    },
+    CostRecorded {
+        task_id: TaskId,
+        department_id: String,
+        tokens_in: u64,
+        tokens_out: u64,
+        cost_usd: f64,
+    },
 }
 
 /// Durable event destination (flushed before live delivery).
