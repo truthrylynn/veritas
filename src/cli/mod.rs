@@ -15,9 +15,11 @@ use crate::approval::{
     ApprovalDecisionKind, ApprovalStore, AuthorityPolicySpec, apply_authority_policy,
 };
 use crate::artifact::ArtifactStore;
+use crate::budget::{BudgetLedger, BudgetPolicySpec};
 use crate::cancel::CancelToken;
 use crate::dag::{resolve_agent_name, validate_and_plan};
 use crate::error::{ValidationError, VeritasError};
+use crate::eval::EvalStore;
 use crate::model::{RunStatus, Workflow};
 use crate::orchestrator::{Orchestrator, ResumeOptions, RunOptions};
 use crate::org::{CompanySpec, compile_workflow_with_org, validate_company};
@@ -65,6 +67,8 @@ pub enum Command {
         org: Option<PathBuf>,
         #[arg(long)]
         policy: Option<PathBuf>,
+        #[arg(long)]
+        budget: Option<PathBuf>,
         #[arg(long = "var", value_parser = parse_kv)]
         vars: Vec<(String, String)>,
     },
@@ -75,6 +79,8 @@ pub enum Command {
         org: Option<PathBuf>,
         #[arg(long)]
         policy: Option<PathBuf>,
+        #[arg(long)]
+        budget: Option<PathBuf>,
         #[arg(short, long)]
         concurrency: Option<usize>,
         #[arg(long)]
@@ -154,6 +160,28 @@ pub enum Command {
         /// Run id, unique prefix, or `latest`
         run_id: String,
     },
+    /// FinOps department budget ledger commands
+    Budget {
+        #[command(subcommand)]
+        command: BudgetCommand,
+    },
+    /// Continuous role evaluation scorecard commands
+    Eval {
+        #[command(subcommand)]
+        command: EvalCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BudgetCommand {
+    /// Show current-month department spend summary
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum EvalCommand {
+    /// Show aggregated role KPI scorecards
+    Report,
 }
 
 #[derive(Debug, Subcommand)]
@@ -196,6 +224,7 @@ fn load_workflow(
     path: &Path,
     org: Option<&Path>,
     policy: Option<&Path>,
+    budget: Option<&Path>,
 ) -> Result<Workflow, VeritasError> {
     let mut wf = Workflow::from_path(path)?;
     if let Some(org_path) = org {
@@ -205,6 +234,10 @@ fn load_workflow(
     if let Some(policy_path) = policy {
         let authority = AuthorityPolicySpec::from_path(policy_path)?;
         wf = apply_authority_policy(&wf, &authority)?;
+    }
+    if let Some(budget_path) = budget {
+        let budget_spec = BudgetPolicySpec::from_path(budget_path)?;
+        wf.budget_policy = Some(budget_spec);
     }
     Ok(wf)
 }
@@ -245,14 +278,20 @@ pub async fn execute(cli: Cli) -> Result<u8, VeritasError> {
             workflow,
             org,
             policy,
+            budget,
             vars,
         } => {
             let vars: BTreeMap<String, String> = vars.into_iter().collect();
-            let result =
-                load_workflow(&workflow, org.as_deref(), policy.as_deref()).and_then(|wf| {
-                    let plan = validate_and_plan(&wf, &vars)?;
-                    Ok((wf, plan))
-                });
+            let result = load_workflow(
+                &workflow,
+                org.as_deref(),
+                policy.as_deref(),
+                budget.as_deref(),
+            )
+            .and_then(|wf| {
+                let plan = validate_and_plan(&wf, &vars)?;
+                Ok((wf, plan))
+            });
             match result {
                 Ok((wf, plan)) => {
                     if cli.json {
@@ -280,13 +319,14 @@ pub async fn execute(cli: Cli) -> Result<u8, VeritasError> {
             workflow: path,
             org,
             policy,
+            budget,
             concurrency,
             dry_run,
             fail_fast,
             vars,
             run_id,
         } => {
-            let wf = load_workflow(&path, org.as_deref(), policy.as_deref())?;
+            let wf = load_workflow(&path, org.as_deref(), policy.as_deref(), budget.as_deref())?;
             let vars: BTreeMap<String, String> = vars.into_iter().collect();
             let plan = validate_and_plan(&wf, &vars)?;
             let eff_concurrency = concurrency.unwrap_or(wf.defaults.concurrency);
@@ -589,6 +629,52 @@ pub async fn execute(cli: Cli) -> Result<u8, VeritasError> {
             }
             Ok(0)
         }
+        Command::Budget { command } => match command {
+            BudgetCommand::Status => {
+                let summary = BudgetLedger::new(store.root_dir())
+                    .summarize_current_month(chrono::Utc::now())?;
+                if cli.json {
+                    print_json(&serde_json::json!({ "departments": summary }));
+                } else if summary.is_empty() {
+                    println!("No budget ledger entries recorded for current month.");
+                } else {
+                    for (dept, s) in &summary {
+                        println!(
+                            "{dept}\tmonthly=${:.4}\tdaily=${:.4}\ttokens_in={}\ttokens_out={}\tentries={}",
+                            s.monthly_spent_usd,
+                            s.daily_spent_usd,
+                            s.total_tokens_in,
+                            s.total_tokens_out,
+                            s.entries
+                        );
+                    }
+                }
+                Ok(0)
+            }
+        },
+        Command::Eval { command } => match command {
+            EvalCommand::Report => {
+                let cards = EvalStore::new(store.root_dir()).scorecards()?;
+                if cli.json {
+                    print_json(&serde_json::json!({ "scorecards": cards }));
+                } else if cards.is_empty() {
+                    println!("No evaluation records found.");
+                } else {
+                    for c in &cards {
+                        println!(
+                            "{}\ttasks={}\tcompletion={:.0}%\trework={:.0}%\tavg_score={:.1}\tavg_cost=${:.4}",
+                            c.role_id,
+                            c.total_tasks,
+                            c.completion_rate * 100.0,
+                            c.rework_rate * 100.0,
+                            c.avg_score,
+                            c.avg_cost_per_task_usd
+                        );
+                    }
+                }
+                Ok(0)
+            }
+        },
     }
 }
 

@@ -3,10 +3,12 @@
 pub mod agent;
 pub mod approval;
 pub mod artifact;
+pub mod budget;
 pub mod cancel;
 pub mod cli;
 pub mod dag;
 pub mod error;
+pub mod eval;
 pub mod event;
 pub mod model;
 pub mod orchestrator;
@@ -22,8 +24,13 @@ pub use approval::{
     ApprovalStore, AuthorityPolicySpec, SignerDecision, apply_authority_policy,
 };
 pub use artifact::{ArtifactRef, ArtifactSpec, ArtifactStore, sha256_hex};
+pub use budget::{
+    BudgetCheckOutcome, BudgetLedger, BudgetPolicySpec, CostEntry, DepartmentBudgetCap,
+    DepartmentSpendSummary,
+};
 pub use cancel::CancelToken;
 pub use error::{AgentError, StoreError, TemplateError, ValidationError, VeritasError};
+pub use eval::{EvalRecord, EvalStore, RoleScorecard};
 pub use event::{EventBus, EventEnvelope, EventSink, RunEvent};
 pub use model::*;
 pub use orchestrator::{Orchestrator, ResumeOptions, RunOptions};

@@ -12,9 +12,11 @@ use tokio::task::JoinSet;
 use crate::agent::{AgentRegistry, AgentRequest, AgentResponse, detect_json};
 use crate::approval::{ApprovalDecisionKind, ApprovalRecord, ApprovalStatus, ApprovalStore};
 use crate::artifact::{ArtifactRef, ArtifactStore};
+use crate::budget::{BudgetCheckOutcome, BudgetLedger, CostEntry};
 use crate::cancel::CancelToken;
 use crate::dag::{ExecutionPlan, resolve_agent_name, validate_and_plan};
 use crate::error::{AgentError, TemplateError, ValidationError, VeritasError};
+use crate::eval::{EvalRecord, EvalStore};
 use crate::event::{EventBus, EventEnvelope, EventSink, RunEvent};
 use crate::model::{
     AgentConfig, AttemptRecord, OutputMode, RetryCondition, RetryPolicy, RunId, RunState,
@@ -316,6 +318,8 @@ struct Engine {
     store: Arc<RunStore>,
     artifact_store: ArtifactStore,
     approval_store: ApprovalStore,
+    budget_ledger: BudgetLedger,
+    eval_store: EvalStore,
     bus: Arc<EventBus>,
     plan: ExecutionPlan,
     state: RunState,
@@ -467,6 +471,82 @@ impl Engine {
                 required_quorum: record.required_quorum,
             })?;
             return Ok(());
+        }
+
+        // Pre-flight department budget guard.
+        if let Some(ref policy) = self.workflow.budget_policy {
+            let spec = &self.plan.task_map[&id];
+            let dept_id = spec
+                .env
+                .get("VERITAS_DEPT_ID")
+                .cloned()
+                .or_else(|| self.workflow.owner_department.clone());
+            if let Some(dept) = dept_id {
+                let est = spec.estimated_cost_usd.unwrap_or(0.0);
+                match self.budget_ledger.check_preflight(
+                    policy,
+                    &dept,
+                    &self.state.run_id,
+                    est,
+                    Utc::now(),
+                )? {
+                    BudgetCheckOutcome::Ok => {}
+                    BudgetCheckOutcome::SoftLimitWarning {
+                        department_id,
+                        spent_usd,
+                        cap_usd,
+                        ratio,
+                    } => {
+                        self.emit(RunEvent::BudgetWarning {
+                            department_id,
+                            spent_usd,
+                            cap_usd,
+                            ratio,
+                        })?;
+                    }
+                    BudgetCheckOutcome::HardLimitExceeded {
+                        department_id,
+                        reason,
+                    } => {
+                        drop(permit);
+                        let now = Utc::now();
+                        let allow_failure = self.state.tasks[&id].allow_failure;
+                        let err_msg = format!("budget blocked [{department_id}]: {reason}");
+                        {
+                            let t = self.task_mut(&id);
+                            t.status = TaskStatus::Failed;
+                            t.started_at = Some(now);
+                            t.finished_at = Some(now);
+                            t.duration_ms = Some(0);
+                            t.error = Some(err_msg.clone());
+                        }
+                        self.save()?;
+                        self.emit(RunEvent::BudgetBlocked {
+                            task_id: id.clone(),
+                            department_id,
+                            reason,
+                        })?;
+                        self.emit(RunEvent::TaskFailed {
+                            task_id: id.clone(),
+                            attempts: 0,
+                            error: err_msg.clone(),
+                            allow_failure,
+                        })?;
+                        if allow_failure {
+                            self.release_dependents(&id)?;
+                        } else {
+                            self.skip_descendants(&id)?;
+                            if self.state.fail_fast {
+                                self.fail_fast_reason =
+                                    Some(format!("fail-fast triggered by task '{id}'"));
+                                cancel.cancel();
+                                self.begin_cancel(&format!("fail-fast triggered by task '{id}'"))?;
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
+            }
         }
 
         let job = self
@@ -695,6 +775,66 @@ impl Engine {
                             .put(&run_id, &id, art_spec, resp.output.as_bytes())?;
                     self.artifacts.insert(art_spec.name.clone(), art_ref);
                 }
+                let spec = &self.plan.task_map[&id];
+                let tokens_in = resp
+                    .metadata
+                    .get("tokens_in")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let tokens_out = resp
+                    .metadata
+                    .get("tokens_out")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let cost_usd = resp
+                    .metadata
+                    .get("cost_usd")
+                    .and_then(|v| v.as_f64())
+                    .or(spec.estimated_cost_usd)
+                    .unwrap_or(0.0);
+                let dept_id = spec
+                    .env
+                    .get("VERITAS_DEPT_ID")
+                    .cloned()
+                    .or_else(|| self.workflow.owner_department.clone());
+                let role_id = spec
+                    .role
+                    .clone()
+                    .or_else(|| spec.env.get("VERITAS_ROLE_ID").cloned())
+                    .unwrap_or_else(|| self.state.tasks[&id].agent.clone());
+                if let Some(ref dept) = dept_id
+                    && (cost_usd > 0.0 || tokens_in > 0 || tokens_out > 0)
+                {
+                    self.budget_ledger.record(&CostEntry {
+                        timestamp: Utc::now(),
+                        department_id: dept.clone(),
+                        run_id: run_id.clone(),
+                        task_id: id.clone(),
+                        role_id: role_id.clone(),
+                        tokens_in,
+                        tokens_out,
+                        cost_usd,
+                    })?;
+                    self.emit(RunEvent::CostRecorded {
+                        task_id: id.clone(),
+                        department_id: dept.clone(),
+                        tokens_in,
+                        tokens_out,
+                        cost_usd,
+                    })?;
+                }
+                self.eval_store.record(&EvalRecord {
+                    timestamp: Utc::now(),
+                    run_id: run_id.clone(),
+                    task_id: id.clone(),
+                    role_id,
+                    department_id: dept_id,
+                    succeeded: true,
+                    attempts: attempts_n.max(1),
+                    duration_ms,
+                    cost_usd,
+                    score: EvalRecord::compute_score(true, attempts_n.max(1)),
+                })?;
                 self.release_dependents(&id)?;
             }
             TaskOutcome::Failed {
@@ -1173,6 +1313,8 @@ impl Orchestrator {
 
         let artifact_store = ArtifactStore::new(self.store.root_dir());
         let artifacts = artifact_store.load_run_index(&run_id)?;
+        let budget_ledger = BudgetLedger::new(self.store.root_dir());
+        let eval_store = EvalStore::new(self.store.root_dir());
 
         let eng = Engine {
             workflow,
@@ -1182,6 +1324,8 @@ impl Orchestrator {
             store: self.store.clone(),
             artifact_store,
             approval_store,
+            budget_ledger,
+            eval_store,
             bus: Arc::new(bus),
             plan,
             state,
@@ -1269,6 +1413,8 @@ impl Orchestrator {
             .collect();
         let artifact_store = ArtifactStore::new(self.store.root_dir());
         let approval_store = ApprovalStore::new(self.store.root_dir());
+        let budget_ledger = BudgetLedger::new(self.store.root_dir());
+        let eval_store = EvalStore::new(self.store.root_dir());
         let mut eng = Engine {
             workflow: workflow.clone(),
             vars,
@@ -1277,6 +1423,8 @@ impl Orchestrator {
             store: self.store.clone(),
             artifact_store,
             approval_store,
+            budget_ledger,
+            eval_store,
             bus: Arc::new(bus),
             plan,
             state,

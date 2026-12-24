@@ -282,6 +282,29 @@ pub fn format_event_line(e: &EventEnvelope) -> String {
             "run suspended: {reason} (waiting: {})",
             waiting_tasks.join(", ")
         ),
+        RunEvent::BudgetWarning {
+            department_id,
+            spent_usd,
+            cap_usd,
+            ratio,
+        } => format!(
+            "budget warning [{department_id}]: ${spent_usd:.4} / ${cap_usd:.2} ({:.0}%)",
+            ratio * 100.0
+        ),
+        RunEvent::BudgetBlocked {
+            task_id,
+            department_id,
+            reason,
+        } => format!("[{task_id}] BUDGET BLOCKED [{department_id}]: {reason}"),
+        RunEvent::CostRecorded {
+            task_id,
+            department_id,
+            tokens_in,
+            tokens_out,
+            cost_usd,
+        } => format!(
+            "[{task_id}] cost recorded [{department_id}]: ${cost_usd:.4} (in={tokens_in} out={tokens_out})"
+        ),
     };
     format!("{:>4} {} {body}", e.seq, e.timestamp.format("%H:%M:%S%.3f"))
 }
