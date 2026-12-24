@@ -101,6 +101,7 @@ pub struct OkrReport {
     pub total_runs: usize,
     pub completed_runs: usize,
     pub total_eval_tasks: usize,
+    pub rework_rate_pct: f64,
     pub monthly_spend_usd: f64,
     pub objectives: Vec<ObjectiveStatus>,
 }
@@ -126,25 +127,10 @@ pub fn project_okrs(
 
     let evals = eval_store.load_all()?;
     let total_eval = evals.len();
-    let completion_rate = if total_eval == 0 {
+    let rework_rate_pct = if total_eval == 0 {
         0.0
     } else {
-        (evals.iter().filter(|e| e.succeeded).count() as f64 / total_eval as f64) * 100.0
-    };
-    let first_pass_rate = if total_eval == 0 {
-        0.0
-    } else {
-        (evals
-            .iter()
-            .filter(|e| e.succeeded && e.attempts <= 1)
-            .count() as f64
-            / total_eval as f64)
-            * 100.0
-    };
-    let avg_cost = if total_eval == 0 {
-        0.0
-    } else {
-        evals.iter().map(|e| e.cost_usd).sum::<f64>() / total_eval as f64
+        (evals.iter().filter(|e| e.attempts > 1).count() as f64 / total_eval as f64) * 100.0
     };
 
     let spend_map = budget_ledger.summarize_current_month(Utc::now())?;
@@ -154,6 +140,36 @@ pub fn project_okrs(
         .objectives
         .iter()
         .map(|obj| {
+            // Filter eval records by objective's owner_department when specified.
+            let scoped_evals: Vec<_> = match &obj.owner_department {
+                Some(dept) => evals
+                    .iter()
+                    .filter(|e| e.department_id.as_deref() == Some(dept.as_str()))
+                    .collect(),
+                None => evals.iter().collect(),
+            };
+            let n = scoped_evals.len();
+            let completion_rate = if n == 0 {
+                0.0
+            } else {
+                (scoped_evals.iter().filter(|e| e.succeeded).count() as f64 / n as f64) * 100.0
+            };
+            let first_pass_rate = if n == 0 {
+                0.0
+            } else {
+                (scoped_evals
+                    .iter()
+                    .filter(|e| e.succeeded && e.attempts <= 1)
+                    .count() as f64
+                    / n as f64)
+                    * 100.0
+            };
+            let avg_cost = if n == 0 {
+                0.0
+            } else {
+                scoped_evals.iter().map(|e| e.cost_usd).sum::<f64>() / n as f64
+            };
+
             let krs = obj
                 .key_results
                 .iter()
@@ -207,6 +223,7 @@ pub fn project_okrs(
         total_runs: runs.len(),
         completed_runs: completed.len(),
         total_eval_tasks: total_eval,
+        rework_rate_pct,
         monthly_spend_usd,
         objectives,
     })

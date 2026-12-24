@@ -319,6 +319,7 @@ struct Engine {
     artifact_store: ArtifactStore,
     approval_store: ApprovalStore,
     budget_ledger: BudgetLedger,
+    reserved_budgets: HashMap<TaskId, (String, f64)>,
     eval_store: EvalStore,
     bus: Arc<EventBus>,
     plan: ExecutionPlan,
@@ -447,7 +448,7 @@ impl Engine {
                 "summary": summary,
                 "artifacts": self.artifacts,
             });
-            let record = ApprovalRecord::new(
+            let mut record = ApprovalRecord::new(
                 &self.state.run_id,
                 &id,
                 spec.policy_ref.clone(),
@@ -456,6 +457,17 @@ impl Engine {
                 spec.approval_quorum.unwrap_or(1),
                 &packet_payload,
             );
+            record.allowed_approvers = spec.allowed_approvers.clone();
+            record.requester = spec.approval_requester.clone();
+            record.risk_level = spec.approval_risk_level.clone();
+            if let Some(secs) = spec.approval_timeout_secs {
+                record.expires_at = Some(now + chrono::Duration::seconds(secs as i64));
+            }
+            for (name, art) in &self.artifacts {
+                record
+                    .artifact_hashes
+                    .insert(name.clone(), art.sha256.clone());
+            }
             self.approval_store.save(&record)?;
             {
                 let t = self.task_mut(&id);
@@ -473,78 +485,84 @@ impl Engine {
             return Ok(());
         }
 
-        // Pre-flight department budget guard.
+        // Pre-flight department budget guard (Fail-Closed + Two-Phase Reservation).
         if let Some(ref policy) = self.workflow.budget_policy {
             let spec = &self.plan.task_map[&id];
-            let dept_id = spec
+            let dept = spec
                 .env
                 .get("VERITAS_DEPT_ID")
                 .cloned()
-                .or_else(|| self.workflow.owner_department.clone());
-            if let Some(dept) = dept_id {
-                let est = spec.estimated_cost_usd.unwrap_or(0.0);
-                match self.budget_ledger.check_preflight(
-                    policy,
-                    &dept,
-                    &self.state.run_id,
-                    est,
-                    Utc::now(),
-                )? {
-                    BudgetCheckOutcome::Ok => {}
-                    BudgetCheckOutcome::SoftLimitWarning {
+                .or_else(|| self.workflow.owner_department.clone())
+                .unwrap_or_else(|| "<unassigned>".to_string());
+            let est = spec.estimated_cost_usd.unwrap_or(0.0);
+            match self.budget_ledger.reserve_preflight(
+                policy,
+                &dept,
+                &self.state.run_id,
+                est,
+                Utc::now(),
+            )? {
+                BudgetCheckOutcome::Ok => {
+                    if est > 0.0 {
+                        self.reserved_budgets.insert(id.clone(), (dept, est));
+                    }
+                }
+                BudgetCheckOutcome::SoftLimitWarning {
+                    department_id,
+                    spent_usd,
+                    cap_usd,
+                    ratio,
+                } => {
+                    if est > 0.0 {
+                        self.reserved_budgets.insert(id.clone(), (dept, est));
+                    }
+                    self.emit(RunEvent::BudgetWarning {
                         department_id,
                         spent_usd,
                         cap_usd,
                         ratio,
-                    } => {
-                        self.emit(RunEvent::BudgetWarning {
-                            department_id,
-                            spent_usd,
-                            cap_usd,
-                            ratio,
-                        })?;
+                    })?;
+                }
+                BudgetCheckOutcome::HardLimitExceeded {
+                    department_id,
+                    reason,
+                } => {
+                    drop(permit);
+                    let now = Utc::now();
+                    let allow_failure = self.state.tasks[&id].allow_failure;
+                    let err_msg = format!("budget blocked [{department_id}]: {reason}");
+                    {
+                        let t = self.task_mut(&id);
+                        t.status = TaskStatus::Failed;
+                        t.started_at = Some(now);
+                        t.finished_at = Some(now);
+                        t.duration_ms = Some(0);
+                        t.error = Some(err_msg.clone());
                     }
-                    BudgetCheckOutcome::HardLimitExceeded {
+                    self.save()?;
+                    self.emit(RunEvent::BudgetBlocked {
+                        task_id: id.clone(),
                         department_id,
                         reason,
-                    } => {
-                        drop(permit);
-                        let now = Utc::now();
-                        let allow_failure = self.state.tasks[&id].allow_failure;
-                        let err_msg = format!("budget blocked [{department_id}]: {reason}");
-                        {
-                            let t = self.task_mut(&id);
-                            t.status = TaskStatus::Failed;
-                            t.started_at = Some(now);
-                            t.finished_at = Some(now);
-                            t.duration_ms = Some(0);
-                            t.error = Some(err_msg.clone());
+                    })?;
+                    self.emit(RunEvent::TaskFailed {
+                        task_id: id.clone(),
+                        attempts: 0,
+                        error: err_msg.clone(),
+                        allow_failure,
+                    })?;
+                    if allow_failure {
+                        self.release_dependents(&id)?;
+                    } else {
+                        self.skip_descendants(&id)?;
+                        if self.state.fail_fast {
+                            self.fail_fast_reason =
+                                Some(format!("fail-fast triggered by task '{id}'"));
+                            cancel.cancel();
+                            self.begin_cancel(&format!("fail-fast triggered by task '{id}'"))?;
                         }
-                        self.save()?;
-                        self.emit(RunEvent::BudgetBlocked {
-                            task_id: id.clone(),
-                            department_id,
-                            reason,
-                        })?;
-                        self.emit(RunEvent::TaskFailed {
-                            task_id: id.clone(),
-                            attempts: 0,
-                            error: err_msg.clone(),
-                            allow_failure,
-                        })?;
-                        if allow_failure {
-                            self.release_dependents(&id)?;
-                        } else {
-                            self.skip_descendants(&id)?;
-                            if self.state.fail_fast {
-                                self.fail_fast_reason =
-                                    Some(format!("fail-fast triggered by task '{id}'"));
-                                cancel.cancel();
-                                self.begin_cancel(&format!("fail-fast triggered by task '{id}'"))?;
-                            }
-                        }
-                        return Ok(());
                     }
+                    return Ok(());
                 }
             }
         }
@@ -802,6 +820,9 @@ impl Engine {
                     .clone()
                     .or_else(|| spec.env.get("VERITAS_ROLE_ID").cloned())
                     .unwrap_or_else(|| self.state.tasks[&id].agent.clone());
+                if let Some((rdept, rest)) = self.reserved_budgets.remove(&id) {
+                    self.budget_ledger.release_reservation(&rdept, rest);
+                }
                 if let Some(ref dept) = dept_id
                     && (cost_usd > 0.0 || tokens_in > 0 || tokens_out > 0)
                 {
@@ -1099,11 +1120,31 @@ impl Orchestrator {
         decision: ApprovalDecisionKind,
         comment: Option<String>,
     ) -> Result<ApprovalRecord, VeritasError> {
+        self.decide_approval_with_hash(run_id_or_prefix, gate_id, actor, decision, comment, None)
+    }
+
+    /// Records an approval or rejection decision with optional Stage 1 TOCTOU `packet_hash` check,
+    /// RBAC/SoD validation, SLA expiry check, and optimistic CAS locking.
+    pub fn decide_approval_with_hash(
+        &self,
+        run_id_or_prefix: &str,
+        gate_id: &str,
+        actor: &str,
+        decision: ApprovalDecisionKind,
+        comment: Option<String>,
+        expected_packet_hash: Option<&str>,
+    ) -> Result<ApprovalRecord, VeritasError> {
         let run_id = self.store.resolve_run_id(run_id_or_prefix)?;
         let approval_store = ApprovalStore::new(self.store.root_dir());
         let mut record = approval_store.load(&run_id, gate_id)?;
-        let quorum_met = record.apply_decision(actor, decision, comment.clone())?;
-        approval_store.save(&record)?;
+        let expected_version = record.version;
+        let quorum_met = record.apply_decision_checked(
+            actor,
+            decision,
+            comment.clone(),
+            expected_packet_hash,
+        )?;
+        approval_store.save_cas(&record, expected_version)?;
 
         let last_seq = self
             .store
@@ -1131,7 +1172,7 @@ impl Orchestrator {
                     t.skip_reason = None;
                     t.output_preview = Some(format!("approved by {actor}"));
                 }
-                ApprovalStatus::Rejected => {
+                ApprovalStatus::Rejected | ApprovalStatus::Expired => {
                     t.status = TaskStatus::Failed;
                     t.finished_at = Some(Utc::now());
                     t.skip_reason = None;
@@ -1195,6 +1236,7 @@ impl Orchestrator {
 
         let approval_store = ApprovalStore::new(self.store.root_dir());
         let approvals = approval_store.load_all(&run_id)?;
+        let live_artifacts = ArtifactStore::new(self.store.root_dir()).load_run_index(&run_id)?;
 
         for id in &plan.topological_order {
             let spec = &plan.task_map[id];
@@ -1207,6 +1249,12 @@ impl Orchestrator {
                 && prev_task.status == TaskStatus::Succeeded
             {
                 if spec.kind == TaskKind::ApprovalGate {
+                    // Stage 2 TOCTOU verification: ensure upstream artifacts did not change after approval.
+                    if let Some(rec) = approvals.get(id)
+                        && rec.status == ApprovalStatus::Approved
+                    {
+                        rec.verify_artifacts(&live_artifacts)?;
+                    }
                     outputs.insert(
                         id.clone(),
                         TaskOutput {
@@ -1325,6 +1373,7 @@ impl Orchestrator {
             artifact_store,
             approval_store,
             budget_ledger,
+            reserved_budgets: HashMap::new(),
             eval_store,
             bus: Arc::new(bus),
             plan,
@@ -1424,6 +1473,7 @@ impl Orchestrator {
             artifact_store,
             approval_store,
             budget_ledger,
+            reserved_budgets: HashMap::new(),
             eval_store,
             bus: Arc::new(bus),
             plan,
