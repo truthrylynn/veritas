@@ -1,0 +1,385 @@
+//! clap definitions and subcommand dispatch.
+
+pub mod init;
+pub mod output;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use tokio::sync::mpsc;
+
+use crate::agent::AgentRegistry;
+use crate::cancel::CancelToken;
+use crate::dag::{resolve_agent_name, validate_and_plan};
+use crate::error::{ValidationError, VeritasError};
+use crate::model::{RunStatus, Workflow};
+use crate::orchestrator::{Orchestrator, ResumeOptions, RunOptions};
+use crate::store::RunStore;
+
+#[derive(Debug, Parser)]
+#[command(name = "veritas", version, about = "Lightweight agent orchestration")]
+pub struct Cli {
+    /// State directory
+    #[arg(
+        long,
+        global = true,
+        env = "VERITAS_STATE_DIR",
+        default_value = ".veritas"
+    )]
+    pub state_dir: PathBuf,
+
+    /// Increase log verbosity (-v: info, -vv: debug); logs go to stderr
+    #[arg(short, long, global = true, action = clap::ArgAction::Count)]
+    pub verbose: u8,
+
+    /// Machine-readable JSON on stdout
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Create a sample workflow file
+    Init {
+        #[arg(default_value = "veritas.workflow.json")]
+        path: PathBuf,
+        #[arg(long, default_value = "sample-pipeline")]
+        name: String,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Validate a workflow definition
+    Validate {
+        workflow: PathBuf,
+        #[arg(long = "var", value_parser = parse_kv)]
+        vars: Vec<(String, String)>,
+    },
+    /// Execute a workflow
+    Run {
+        workflow: PathBuf,
+        #[arg(short, long)]
+        concurrency: Option<usize>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        fail_fast: bool,
+        #[arg(long = "var", value_parser = parse_kv)]
+        vars: Vec<(String, String)>,
+        #[arg(long)]
+        run_id: Option<String>,
+    },
+    /// Resume a failed or cancelled run from incomplete tasks
+    Resume {
+        /// Run id, unique prefix, or `latest`
+        run_id: String,
+        #[arg(short, long)]
+        concurrency: Option<usize>,
+        #[arg(long)]
+        fail_fast: bool,
+        #[arg(long = "var", value_parser = parse_kv)]
+        vars: Vec<(String, String)>,
+    },
+    /// Show a run's state
+    Status {
+        /// Run id, unique prefix, or `latest`
+        run_id: String,
+        #[arg(long)]
+        events: bool,
+    },
+    /// List recent runs
+    List {
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long, value_enum)]
+        status: Option<StatusArg>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum StatusArg {
+    Pending,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl From<StatusArg> for RunStatus {
+    fn from(s: StatusArg) -> Self {
+        match s {
+            StatusArg::Pending => RunStatus::Pending,
+            StatusArg::Running => RunStatus::Running,
+            StatusArg::Succeeded => RunStatus::Succeeded,
+            StatusArg::Failed => RunStatus::Failed,
+            StatusArg::Cancelled => RunStatus::Cancelled,
+        }
+    }
+}
+
+fn parse_kv(s: &str) -> Result<(String, String), String> {
+    match s.split_once('=') {
+        Some((k, v)) if !k.is_empty() => Ok((k.to_string(), v.to_string())),
+        _ => Err(format!("invalid KEY=VALUE: '{s}'")),
+    }
+}
+
+fn load_workflow(path: &Path) -> Result<Workflow, VeritasError> {
+    Workflow::from_path(path)
+}
+
+fn print_json(v: &serde_json::Value) {
+    println!("{}", serde_json::to_string_pretty(v).expect("serializable"));
+}
+
+fn exit_code_for(status: RunStatus) -> u8 {
+    match status {
+        RunStatus::Succeeded => 0,
+        RunStatus::Cancelled => 130,
+        _ => 1,
+    }
+}
+
+/// Executes the parsed CLI and returns the process exit code.
+pub async fn execute(cli: Cli) -> Result<u8, VeritasError> {
+    let store = RunStore::new(cli.state_dir.clone());
+    match cli.command {
+        Command::Init { path, name, force } => {
+            init::write_sample(&path, &name, force)?;
+            if cli.json {
+                print_json(&serde_json::json!({
+                    "path": path.display().to_string(),
+                    "workflow_name": name,
+                }));
+            } else {
+                println!(
+                    "Created workflow '{name}' at {}\nNext: veritas validate {0}",
+                    path.display()
+                );
+            }
+            Ok(0)
+        }
+        Command::Validate { workflow, vars } => {
+            let vars: BTreeMap<String, String> = vars.into_iter().collect();
+            let result = load_workflow(&workflow).and_then(|wf| {
+                let plan = validate_and_plan(&wf, &vars)?;
+                Ok((wf, plan))
+            });
+            match result {
+                Ok((wf, plan)) => {
+                    if cli.json {
+                        print_json(&serde_json::json!({
+                            "valid": true,
+                            "workflow_name": wf.name,
+                            "task_count": plan.task_map.len(),
+                            "topological_order": plan.topological_order,
+                            "layers": plan.layers,
+                        }));
+                    } else {
+                        print!("{}", output::format_validate(&wf, &plan));
+                    }
+                    Ok(0)
+                }
+                Err(e) => {
+                    if cli.json && matches!(e, VeritasError::Validation(_)) {
+                        print_json(&serde_json::json!({"valid": false, "error": e.to_string()}));
+                    }
+                    Err(e)
+                }
+            }
+        }
+        Command::Run {
+            workflow: path,
+            concurrency,
+            dry_run,
+            fail_fast,
+            vars,
+            run_id,
+        } => {
+            let wf = load_workflow(&path)?;
+            let vars: BTreeMap<String, String> = vars.into_iter().collect();
+            let plan = validate_and_plan(&wf, &vars)?;
+            let eff_concurrency = concurrency.unwrap_or(wf.defaults.concurrency);
+            if eff_concurrency < 1 {
+                return Err(ValidationError::InvalidConcurrency(eff_concurrency).into());
+            }
+            if dry_run {
+                if cli.json {
+                    let layers: Vec<Vec<serde_json::Value>> = plan
+                        .layers
+                        .iter()
+                        .map(|l| {
+                            l.iter()
+                                .map(|id| {
+                                    let t = &plan.task_map[id];
+                                    let retry = t.retry.as_ref().unwrap_or(&wf.defaults.retry);
+                                    serde_json::json!({
+                                        "task_id": id,
+                                        "agent": resolve_agent_name(&wf, t),
+                                        "timeout_secs": t.timeout_secs.unwrap_or(wf.defaults.timeout_secs),
+                                        "retry": retry,
+                                        "depends_on": t.depends_on,
+                                        "allow_failure": t.allow_failure,
+                                    })
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    print_json(&serde_json::json!({
+                        "dry_run": true,
+                        "workflow_name": wf.name,
+                        "task_count": plan.task_map.len(),
+                        "concurrency": eff_concurrency,
+                        "topological_order": plan.topological_order,
+                        "layers": layers,
+                    }));
+                } else {
+                    print!("{}", output::format_dry_run(&wf, &plan, eff_concurrency));
+                }
+                return Ok(0);
+            }
+
+            let base = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let base = std::fs::canonicalize(&base).unwrap_or(base);
+            let orchestrator =
+                Orchestrator::new(Arc::new(AgentRegistry::with_defaults()), Arc::new(store));
+            let cancel = CancelToken::new();
+            spawn_signal_listener(cancel.clone());
+
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let printer = tokio::spawn(async move {
+                while let Some(ev) = rx.recv().await {
+                    eprintln!("{}", output::format_event_line(&ev));
+                }
+            });
+            let state = orchestrator
+                .run(
+                    &wf,
+                    RunOptions {
+                        run_id,
+                        workflow_path: Some(path.clone()),
+                        concurrency,
+                        fail_fast: fail_fast.then_some(true),
+                        vars,
+                        base_working_dir: base,
+                    },
+                    cancel,
+                    Some(tx),
+                )
+                .await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), printer).await;
+            let state = state?;
+            if cli.json {
+                print_json(&serde_json::to_value(&state).expect("serializable"));
+            } else {
+                print!("{}", output::format_run_summary(&state));
+            }
+            Ok(exit_code_for(state.status))
+        }
+        Command::Resume {
+            run_id,
+            concurrency,
+            fail_fast,
+            vars,
+        } => {
+            let vars: BTreeMap<String, String> = vars.into_iter().collect();
+            let orchestrator =
+                Orchestrator::new(Arc::new(AgentRegistry::with_defaults()), Arc::new(store));
+            let cancel = CancelToken::new();
+            spawn_signal_listener(cancel.clone());
+
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let printer = tokio::spawn(async move {
+                while let Some(ev) = rx.recv().await {
+                    eprintln!("{}", output::format_event_line(&ev));
+                }
+            });
+            let state = orchestrator
+                .resume(
+                    &run_id,
+                    ResumeOptions {
+                        concurrency,
+                        fail_fast: fail_fast.then_some(true),
+                        vars,
+                        base_working_dir: None,
+                    },
+                    cancel,
+                    Some(tx),
+                )
+                .await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), printer).await;
+            let state = state?;
+            if cli.json {
+                print_json(&serde_json::to_value(&state).expect("serializable"));
+            } else {
+                print!("{}", output::format_run_summary(&state));
+            }
+            Ok(exit_code_for(state.status))
+        }
+        Command::Status { run_id, events } => {
+            let state = store.load_state(&run_id)?;
+            let evs = if events {
+                Some(store.load_events(&state.run_id)?)
+            } else {
+                None
+            };
+            if cli.json {
+                let mut v = serde_json::json!({ "state": state });
+                if let Some(e) = &evs {
+                    v["events"] = serde_json::to_value(e).expect("serializable");
+                }
+                print_json(&v);
+            } else {
+                print!("{}", output::format_status(&state));
+                if let Some(e) = &evs {
+                    println!("\nEvents:");
+                    print!("{}", output::format_events(e));
+                }
+            }
+            Ok(0)
+        }
+        Command::List { limit, status } => {
+            let runs = store.list_runs(status.map(Into::into), limit)?;
+            if cli.json {
+                print_json(&serde_json::json!({ "runs": runs }));
+            } else if runs.is_empty() {
+                println!("No runs found.");
+            } else {
+                print!("{}", output::format_list(&runs));
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn spawn_signal_listener(cancel: CancelToken) {
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let Ok(mut term) = signal(SignalKind::terminate()) else {
+                let _ = tokio::signal::ctrl_c().await;
+                cancel.cancel();
+                return;
+            };
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        eprintln!("signal received, cancelling run...");
+        cancel.cancel();
+    });
+}
