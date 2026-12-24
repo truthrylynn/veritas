@@ -328,3 +328,143 @@ fn cli_toml_yaml_init_validate_run_and_errors() {
     assert_eq!(code(&veritas(d, &["validate", "missing.toml"])), 3);
     assert_eq!(code(&veritas(d, &["run", "missing.yaml"])), 3);
 }
+
+#[test]
+fn cli_resume_force_on_stale_running_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let wf = r#"{
+        "name": "stale-running",
+        "defaults": {"agent": "sh"},
+        "agents": {"sh": {"type": "process", "command": "sh", "args": ["-c"]}},
+        "tasks": [
+            {"id": "step1", "args": ["echo one"]},
+            {"id": "step2", "depends_on": ["step1"], "args": ["echo two:{{tasks.step1.output}}"]}
+        ]
+    }"#;
+    std::fs::write(d.join("wf.json"), wf).unwrap();
+
+    let o1 = veritas(
+        d,
+        &[
+            "--state-dir",
+            "st",
+            "run",
+            "wf.json",
+            "--run-id",
+            "stale-1",
+            "--json",
+        ],
+    );
+    assert_eq!(code(&o1), 0, "{}", text(&o1.stderr));
+    let v1 = stdout_json(&o1);
+    let step1_ts = v1["tasks"]["step1"]["finished_at"].clone();
+
+    // Mutate state.json to simulate crash while step2 was running
+    let state_path = d.join("st/runs/stale-1/state.json");
+    let mut state: Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+    state["status"] = serde_json::json!("running");
+    state["finished_at"] = Value::Null;
+    state["tasks"]["step2"]["status"] = serde_json::json!("running");
+    state["tasks"]["step2"]["finished_at"] = Value::Null;
+    std::fs::write(&state_path, serde_json::to_string_pretty(&state).unwrap()).unwrap();
+
+    // E2: resume without --force -> exit 2 with running message
+    let o_no_force = veritas(d, &["--state-dir", "st", "resume", "stale-1"]);
+    assert_eq!(code(&o_no_force), 2);
+    let err_msg = text(&o_no_force.stderr).to_lowercase();
+    assert!(
+        err_msg.contains("cannot resume") && err_msg.contains("running"),
+        "unexpected stderr: {err_msg}"
+    );
+
+    // E3: nonexistent run with --force -> exit 3
+    let o_missing = veritas(
+        d,
+        &["--state-dir", "st", "resume", "nonexistent", "--force"],
+    );
+    assert_eq!(code(&o_missing), 3);
+
+    // E4: invalid concurrency 0 with --force -> exit 2
+    let o_conc = veritas(
+        d,
+        &[
+            "--state-dir",
+            "st",
+            "resume",
+            "stale-1",
+            "--force",
+            "--concurrency",
+            "0",
+        ],
+    );
+    assert_eq!(code(&o_conc), 2);
+
+    // N3: resume with --force --json -> exit 0, step1 preserved, step2 re-executed
+    let o_force = veritas(
+        d,
+        &[
+            "--state-dir",
+            "st",
+            "resume",
+            "stale-1",
+            "--force",
+            "--json",
+        ],
+    );
+    assert_eq!(code(&o_force), 0, "{}", text(&o_force.stderr));
+    let v2 = stdout_json(&o_force);
+    assert_eq!(v2["status"], "succeeded");
+    assert_eq!(v2["tasks"]["step1"]["finished_at"], step1_ts);
+    assert_eq!(v2["tasks"]["step2"]["status"], "succeeded");
+}
+
+#[test]
+fn cli_resume_preserves_vars_and_accumulates_duration() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let marker = d.join("allow.txt");
+    let wf = format!(
+        r#"{{
+            "name": "vars-dur",
+            "defaults": {{"agent": "sh"}},
+            "agents": {{"sh": {{"type": "process", "command": "sh", "args": ["-c"]}}}},
+            "tasks": [
+                {{"id": "step1", "args": ["sleep 0.1 && echo {{vars.env_name}}"]}},
+                {{"id": "step2", "depends_on": ["step1"], "args": ["sleep 0.1 && test -f '{}' && echo {{vars.env_name}}"]}}
+            ]
+        }}"#,
+        marker.display()
+    );
+    std::fs::write(d.join("wf.json"), wf).unwrap();
+
+    // Run 1 with --var env_name=prod, fails at step2
+    let o1 = veritas(
+        d,
+        &[
+            "--state-dir",
+            "st",
+            "run",
+            "wf.json",
+            "--run-id",
+            "vd-1",
+            "--var",
+            "env_name=prod",
+            "--json",
+        ],
+    );
+    assert_eq!(code(&o1), 1, "{}", text(&o1.stderr));
+    let v1 = stdout_json(&o1);
+    let d1 = v1["duration_ms"].as_u64().expect("d1");
+    assert!(d1 >= 80, "expected d1 >= 80, got {d1}");
+
+    // Fix condition and resume WITHOUT --var
+    std::fs::write(&marker, "ok").unwrap();
+    let o2 = veritas(d, &["--state-dir", "st", "resume", "vd-1", "--json"]);
+    assert_eq!(code(&o2), 0, "{}", text(&o2.stderr));
+    let v2 = stdout_json(&o2);
+    assert_eq!(v2["status"], "succeeded");
+    let d2 = v2["duration_ms"].as_u64().expect("d2");
+    assert!(d2 >= d1 + 80, "expected d2 ({d2}) >= d1 ({d1}) + 80");
+}

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::agent::{AgentRequest, AgentResponse, AgentRunner, detect_json};
 use crate::cancel::CancelToken;
 use crate::error::AgentError;
-use crate::model::{AgentConfig, OutputMode};
+use crate::model::{AgentConfig, LlmProvider, OutputMode};
 
 pub struct HttpLlmAgent {
     client: reqwest::Client,
@@ -49,6 +49,8 @@ impl AgentRunner for HttpLlmAgent {
             output_mode,
             max_output_bytes,
             headers,
+            provider,
+            anthropic_version,
         } = &req.agent_config
         else {
             return Err(AgentError::Execution(
@@ -74,47 +76,93 @@ impl AgentRunner for HttpLlmAgent {
             None => None,
         };
 
-        let mut messages = Vec::new();
-        if let Some(sys) = system_prompt {
-            messages.push(json!({ "role": "system", "content": sys }));
-        }
-        messages.push(json!({
-            "role": "user",
-            "content": req.prompt.as_deref().unwrap_or("")
-        }));
-
-        let mut body = json!({
-            "model": model,
-            "messages": messages,
-        });
-        if let Some(t) = temperature {
-            body["temperature"] = json!(t);
-        }
-        if let Some(m) = max_tokens {
-            body["max_tokens"] = json!(m);
-        }
+        let prompt = req.prompt.as_deref().unwrap_or("");
+        let anthropic = *provider == LlmProvider::Anthropic;
+        let body = if anthropic {
+            let mut body = json!({
+                "model": model,
+                "max_tokens": max_tokens.unwrap_or(1024),
+                "messages": [{ "role": "user", "content": prompt }],
+            });
+            if let Some(sys) = system_prompt {
+                body["system"] = json!(sys);
+            }
+            if let Some(t) = temperature {
+                body["temperature"] = json!(t);
+            }
+            body
+        } else {
+            let mut messages = Vec::new();
+            if let Some(sys) = system_prompt {
+                messages.push(json!({ "role": "system", "content": sys }));
+            }
+            messages.push(json!({ "role": "user", "content": prompt }));
+            let mut body = json!({
+                "model": model,
+                "messages": messages,
+            });
+            if let Some(t) = temperature {
+                body["temperature"] = json!(t);
+            }
+            if let Some(m) = max_tokens {
+                body["max_tokens"] = json!(m);
+            }
+            body
+        };
 
         let mut builder = self.client.post(endpoint).json(&body);
-        if let Some(key) = api_key {
+        if anthropic {
+            if let Some(key) = api_key {
+                builder = builder.header("x-api-key", key);
+            }
+            builder = builder.header(
+                "anthropic-version",
+                anthropic_version.as_deref().unwrap_or("2023-06-01"),
+            );
+        } else if let Some(key) = api_key {
             builder = builder.bearer_auth(key);
         }
+        // Custom headers are applied last; for Anthropic they override defaults.
+        let mut header_map = reqwest::header::HeaderMap::new();
         for (k, v) in headers {
-            builder = builder.header(k.as_str(), v.as_str());
+            let name = reqwest::header::HeaderName::from_bytes(k.as_bytes())
+                .map_err(|e| AgentError::Execution(format!("invalid header name '{k}': {e}")))?;
+            let value = reqwest::header::HeaderValue::from_str(v).map_err(|e| {
+                AgentError::Execution(format!("invalid header value for '{k}': {e}"))
+            })?;
+            header_map.insert(name, value);
+        }
+        let mut http_req = builder
+            .build()
+            .map_err(|e| AgentError::Execution(e.to_string()))?;
+        for (name, value) in header_map.iter() {
+            http_req.headers_mut().insert(name.clone(), value.clone());
         }
 
         let start = Instant::now();
         let timeout_secs = req.timeout.as_secs().max(1);
-        let fut = async {
-            let resp = builder
-                .send()
+        let client = self.client.clone();
+        let limit = *max_output_bytes;
+        let fut = async move {
+            let mut resp = client
+                .execute(http_req)
                 .await
                 .map_err(|e| AgentError::Execution(e.to_string()))?;
             let status = resp.status();
-            let bytes = resp
-                .bytes()
+            let mut buf: Vec<u8> = Vec::new();
+            while let Some(chunk) = resp
+                .chunk()
                 .await
-                .map_err(|e| AgentError::Execution(e.to_string()))?;
-            Ok::<_, AgentError>((status, bytes))
+                .map_err(|e| AgentError::Execution(e.to_string()))?
+            {
+                if buf.len() + chunk.len() > limit {
+                    return Err(AgentError::InvalidOutput(format!(
+                        "HTTP response body exceeds max_output_bytes ({limit})"
+                    )));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok::<_, AgentError>((status, buf))
         };
 
         let (status, bytes) = tokio::select! {
@@ -135,27 +183,40 @@ impl AgentRunner for HttpLlmAgent {
             });
         }
 
-        if bytes.len() > *max_output_bytes {
-            return Err(AgentError::InvalidOutput(format!(
-                "HTTP response body ({} bytes) exceeds max_output_bytes ({max_output_bytes})",
-                bytes.len()
-            )));
-        }
-
         let parsed: Value = serde_json::from_slice(&bytes)
             .map_err(|e| AgentError::InvalidOutput(format!("invalid JSON response: {e}")))?;
-        let content = parsed
-            .get("choices")
-            .and_then(|c| c.get(0))
-            .and_then(|c0| c0.get("message"))
-            .and_then(|m| m.get("content"))
-            .and_then(|c| c.as_str())
-            .ok_or_else(|| {
-                AgentError::InvalidOutput(
-                    "missing string at 'choices[0].message.content'".to_string(),
-                )
-            })?
-            .to_string();
+        let content = if anthropic {
+            let text: String = parsed
+                .get("content")
+                .and_then(|c| c.as_array())
+                .map(|blocks| {
+                    blocks
+                        .iter()
+                        .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+                        .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                        .collect::<String>()
+                })
+                .unwrap_or_default();
+            if text.is_empty() {
+                return Err(AgentError::InvalidOutput(
+                    "no text blocks in 'content' array".to_string(),
+                ));
+            }
+            text
+        } else {
+            parsed
+                .get("choices")
+                .and_then(|c| c.get(0))
+                .and_then(|c0| c0.get("message"))
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_str())
+                .ok_or_else(|| {
+                    AgentError::InvalidOutput(
+                        "missing string at 'choices[0].message.content'".to_string(),
+                    )
+                })?
+                .to_string()
+        };
 
         let json_output = match output_mode {
             OutputMode::Json => {
@@ -231,6 +292,8 @@ mod tests {
             output_mode: OutputMode::Text,
             max_output_bytes: 1_048_576,
             headers: BTreeMap::new(),
+            provider: LlmProvider::OpenAi,
+            anthropic_version: None,
         }
     }
 
@@ -267,6 +330,8 @@ mod tests {
                 output_mode: OutputMode::Text,
                 max_output_bytes: 1_048_576,
                 headers,
+                provider: LlmProvider::OpenAi,
+                anthropic_version: None,
             },
         );
         req.env.insert("TEST_KEY".into(), "secret-key".into());

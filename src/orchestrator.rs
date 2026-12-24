@@ -52,6 +52,7 @@ impl Default for RunOptions {
 pub struct ResumeOptions {
     pub concurrency: Option<usize>,
     pub fail_fast: Option<bool>,
+    pub force: bool,
     pub vars: BTreeMap<String, String>,
     pub base_working_dir: Option<PathBuf>,
 }
@@ -145,8 +146,10 @@ async fn run_task(
     job: Result<TaskJob, (String, String)>,
     task_id: TaskId,
     cancel: CancelToken,
-    _permit: OwnedSemaphorePermit,
+    permit: OwnedSemaphorePermit,
+    semaphore: Arc<Semaphore>,
 ) -> TaskResult {
+    let mut permit = Some(permit);
     let started_at = Utc::now();
     let job = match job {
         Ok(j) => j,
@@ -283,8 +286,18 @@ async fn run_task(
                         },
                     );
                 }
+                drop(permit.take());
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_millis(backoff.unwrap_or(0))) => {}
+                    _ = cancel.cancelled() => return finish(attempts, TaskOutcome::Cancelled),
+                }
+                tokio::select! {
+                    acquired = semaphore.clone().acquire_owned() => {
+                        match acquired {
+                            Ok(p) => permit = Some(p),
+                            Err(_) => return finish(attempts, TaskOutcome::Cancelled),
+                        }
+                    }
                     _ = cancel.cancelled() => return finish(attempts, TaskOutcome::Cancelled),
                 }
             }
@@ -364,6 +377,7 @@ impl Engine {
         &mut self,
         id: TaskId,
         permit: OwnedSemaphorePermit,
+        semaphore: &Arc<Semaphore>,
         join_set: &mut JoinSet<TaskResult>,
         cancel: &CancelToken,
     ) -> Result<(), VeritasError> {
@@ -380,7 +394,13 @@ impl Engine {
             t.started_at = Some(Utc::now());
         }
         self.save()?;
-        let handle = join_set.spawn(run_task(job, id.clone(), cancel.clone(), permit));
+        let handle = join_set.spawn(run_task(
+            job,
+            id.clone(),
+            cancel.clone(),
+            permit,
+            semaphore.clone(),
+        ));
         self.running_ids.insert(handle.id(), id);
         Ok(())
     }
@@ -461,7 +481,7 @@ impl Engine {
                 }
                 agent_wd = working_dir.clone();
             }
-            AgentConfig::Mock { .. } => {}
+            AgentConfig::Mock { .. } | AgentConfig::Custom { .. } => {}
         }
         for (k, v) in &spec.env {
             env.insert(k.clone(), render(v)?);
@@ -659,6 +679,7 @@ impl Engine {
         concurrency: usize,
         cancel: CancelToken,
         clock: Instant,
+        prior_duration_ms: u64,
     ) -> Result<RunState, VeritasError> {
         // Internal token: fail_fast must not cancel the caller's token.
         let token = CancelToken::new();
@@ -693,13 +714,19 @@ impl Engine {
                         break;
                     };
                     let id = self.ready.pop_front().expect("non-empty");
-                    self.dispatch(id, permit, &mut join_set, &token)?;
+                    self.dispatch(id, permit, &semaphore, &mut join_set, &token)?;
                 }
-                if join_set.is_empty() {
+                if join_set.is_empty() && (self.cancelling || self.ready.is_empty()) {
                     break;
                 }
                 let grace = self.grace_deadline;
                 tokio::select! {
+                    permit = semaphore.clone().acquire_owned(), if !self.cancelling && !self.ready.is_empty() => {
+                        if let Ok(permit) = permit {
+                            let id = self.ready.pop_front().expect("non-empty");
+                            self.dispatch(id, permit, &semaphore, &mut join_set, &token)?;
+                        }
+                    }
                     joined = join_set.join_next() => {
                         match joined {
                             None => {}
@@ -743,6 +770,9 @@ impl Engine {
         .await;
         bridge.abort();
         loop_result?;
+        if token.is_cancelled() && !self.cancelling {
+            self.begin_cancel("cancellation requested")?;
+        }
 
         // Sweep tasks that never ran.
         let leftover: Vec<TaskId> = self
@@ -787,7 +817,7 @@ impl Engine {
         } else {
             RunStatus::Succeeded
         };
-        let duration_ms = clock.elapsed().as_millis() as u64;
+        let duration_ms = prior_duration_ms.saturating_add(clock.elapsed().as_millis() as u64);
         self.state.finished_at = Some(Utc::now());
         self.state.duration_ms = Some(duration_ms);
         self.save()?;
@@ -817,15 +847,18 @@ impl Orchestrator {
     ) -> Result<RunState, VeritasError> {
         let run_id = self.store.resolve_run_id(run_id_or_prefix)?;
         let prev_state = self.store.load_state(&run_id)?;
-        if prev_state.status == RunStatus::Running {
+        if prev_state.status == RunStatus::Running && !options.force {
             return Err(ValidationError::CannotResume {
                 run_id,
-                reason: "run is currently in 'running' state".into(),
+                reason: "run is currently in 'running' state (pass --force to resume anyway)"
+                    .into(),
             }
             .into());
         }
         let workflow = self.store.load_workflow(&run_id)?;
-        let plan = validate_and_plan(&workflow, &options.vars)?;
+        let mut override_vars = prev_state.vars.clone();
+        override_vars.extend(options.vars.clone());
+        let plan = validate_and_plan(&workflow, &override_vars)?;
         let concurrency = options.concurrency.unwrap_or(prev_state.concurrency);
         if concurrency < 1 {
             return Err(ValidationError::InvalidConcurrency(concurrency).into());
@@ -844,7 +877,7 @@ impl Orchestrator {
         }
 
         let mut vars = workflow.vars.clone();
-        vars.extend(options.vars.clone());
+        vars.extend(override_vars);
 
         let mut outputs: HashMap<TaskId, TaskOutput> = HashMap::new();
         let mut tasks = BTreeMap::new();
@@ -921,14 +954,15 @@ impl Orchestrator {
                 .unwrap_or_else(|| PathBuf::from("."))
         });
 
+        let prior_duration_ms = prev_state.duration_ms.unwrap_or(0);
         let mut state = prev_state;
         state.status = RunStatus::Running;
         state.concurrency = concurrency;
         state.fail_fast = fail_fast;
         state.finished_at = None;
-        state.duration_ms = None;
         state.tasks = tasks;
         state.task_order = plan.topological_order.clone();
+        state.vars = vars.clone();
 
         let total_tasks = plan.task_map.len();
         let reused_tasks = succeeded_set.len();
@@ -962,7 +996,8 @@ impl Orchestrator {
         })?;
         eng.save()?;
 
-        eng.execute(concurrency, cancel, Instant::now()).await
+        eng.execute(concurrency, cancel, Instant::now(), prior_duration_ms)
+            .await
     }
 
     /// Executes `workflow`. Task failures/cancellation are reflected in the returned
@@ -1005,6 +1040,7 @@ impl Orchestrator {
             duration_ms: None,
             tasks,
             task_order: plan.topological_order.clone(),
+            vars: vars.clone(),
         };
         self.store.init_run(workflow, &state)?;
 
@@ -1045,7 +1081,7 @@ impl Orchestrator {
         eng.state.status = RunStatus::Running;
         eng.save()?;
 
-        eng.execute(concurrency, cancel, clock).await
+        eng.execute(concurrency, cancel, clock, 0).await
     }
 }
 
