@@ -21,9 +21,11 @@ use crate::dag::{resolve_agent_name, validate_and_plan};
 use crate::error::{ValidationError, VeritasError};
 use crate::eval::EvalStore;
 use crate::model::{RunStatus, Workflow};
+use crate::okr::{OkrSpec, project_okrs};
 use crate::orchestrator::{Orchestrator, ResumeOptions, RunOptions};
 use crate::org::{CompanySpec, compile_workflow_with_org, validate_company};
 use crate::store::RunStore;
+use crate::work_order::{WorkOrder, WorkOrderStatus, WorkOrderStore};
 
 #[derive(Debug, Parser)]
 #[command(name = "veritas", version, about = "Lightweight agent orchestration")]
@@ -170,6 +172,16 @@ pub enum Command {
         #[command(subcommand)]
         command: EvalCommand,
     },
+    /// WorkOrder ticket management commands
+    WorkOrder {
+        #[command(subcommand)]
+        command: WorkOrderCommand,
+    },
+    /// DTO Telemetry & automatic OKR projection commands
+    Okr {
+        #[command(subcommand)]
+        command: OkrCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -182,6 +194,37 @@ pub enum BudgetCommand {
 pub enum EvalCommand {
     /// Show aggregated role KPI scorecards
     Report,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorkOrderCommand {
+    /// Create a new structured WorkOrder ticket
+    Create {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        sop: PathBuf,
+        #[arg(long)]
+        org: Option<PathBuf>,
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        #[arg(long)]
+        budget: Option<PathBuf>,
+        #[arg(long)]
+        requester: Option<String>,
+        #[arg(long)]
+        okr: Option<String>,
+    },
+    /// List recorded WorkOrder tickets
+    List,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum OkrCommand {
+    /// Project live RunStore/EvalStore/BudgetLedger metrics onto an OKR spec
+    Status { okr_file: PathBuf },
 }
 
 #[derive(Debug, Subcommand)]
@@ -670,6 +713,107 @@ pub async fn execute(cli: Cli) -> Result<u8, VeritasError> {
                             c.avg_score,
                             c.avg_cost_per_task_usd
                         );
+                    }
+                }
+                Ok(0)
+            }
+        },
+        Command::WorkOrder { command } => {
+            let wo_store = WorkOrderStore::new(store.root_dir());
+            match command {
+                WorkOrderCommand::Create {
+                    id,
+                    title,
+                    sop,
+                    org,
+                    policy,
+                    budget,
+                    requester,
+                    okr,
+                } => {
+                    let now = chrono::Utc::now();
+                    let wo = WorkOrder {
+                        ticket_id: id,
+                        title,
+                        sop_path: sop,
+                        org_path: org,
+                        policy_path: policy,
+                        budget_path: budget,
+                        requester,
+                        linked_okr: okr,
+                        run_id: None,
+                        status: WorkOrderStatus::Open,
+                        created_at: now,
+                        updated_at: now,
+                    };
+                    let path = wo_store.save(&wo)?;
+                    if cli.json {
+                        print_json(&serde_json::to_value(&wo).expect("serializable"));
+                    } else {
+                        println!(
+                            "Created WorkOrder '{}' ({}) at {}",
+                            wo.ticket_id,
+                            wo.title,
+                            path.display()
+                        );
+                    }
+                    Ok(0)
+                }
+                WorkOrderCommand::List => {
+                    let list = wo_store.list()?;
+                    if cli.json {
+                        print_json(&serde_json::json!({ "work_orders": list }));
+                    } else if list.is_empty() {
+                        println!("No work orders found.");
+                    } else {
+                        for wo in &list {
+                            println!(
+                                "{}\tstatus={}\tsop={}\ttitle={}",
+                                wo.ticket_id,
+                                wo.status.as_str(),
+                                wo.sop_path.display(),
+                                wo.title
+                            );
+                        }
+                    }
+                    Ok(0)
+                }
+            }
+        }
+        Command::Okr { command } => match command {
+            OkrCommand::Status { okr_file } => {
+                let spec = OkrSpec::from_path(&okr_file)?;
+                let report = project_okrs(
+                    &spec,
+                    &store,
+                    &EvalStore::new(store.root_dir()),
+                    &BudgetLedger::new(store.root_dir()),
+                )?;
+                if cli.json {
+                    print_json(&serde_json::to_value(&report).expect("serializable"));
+                } else {
+                    println!(
+                        "OKR Report ({})  runs={}/{}  eval_tasks={}  monthly_spend=${:.4}",
+                        report.quarter,
+                        report.completed_runs,
+                        report.total_runs,
+                        report.total_eval_tasks,
+                        report.monthly_spend_usd
+                    );
+                    for obj in &report.objectives {
+                        println!("\n[{}] {}", obj.id, obj.title);
+                        for kr in &obj.key_results {
+                            println!(
+                                "  - {} ({}): {:.2} / {:.2}{}  [{:.0}% | {}]",
+                                kr.id,
+                                kr.title,
+                                kr.current,
+                                kr.target,
+                                kr.unit,
+                                kr.progress_pct,
+                                if kr.on_track { "ON_TRACK" } else { "AT_RISK" }
+                            );
+                        }
                     }
                 }
                 Ok(0)

@@ -1,0 +1,26 @@
+quarter: "2026-Q4"
+objectives:
+  - id: "obj-delivery-reliability"
+    title: "Veritas Ops 자율 개발 파이프라인 신뢰성 확보"
+    owner_department: "dept-engineering"
+    key_results:
+      - id: "kr-completion"
+        title: "에이전트 태스크 완료율"
+        metric: "completion_rate"
+        target: 95.0
+        unit: "%"
+      - id: "kr-first-pass"
+        title: "재작업 없는 1차 통과율"
+        metric: "first_pass_rate"
+        target: 90.0
+        unit: "%"
+      - id: "kr-completed-runs"
+        title: "누적 완료 워크플로우 실행 수"
+        metric: "total_completed_runs"
+        target: 1.0
+        unit: " runs"
+      - id: "kr-avg-cost"
+        title: "태스크당 평균 비용"
+        metric: "avg_cost_per_task_usd"
+        target: 1.0
+        unit: " USD"
