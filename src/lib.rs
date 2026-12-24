@@ -1,6 +1,7 @@
 //! `veritas` — lightweight agent orchestration library and CLI.
 
 pub mod agent;
+pub mod approval;
 pub mod artifact;
 pub mod cancel;
 pub mod cli;
@@ -15,6 +16,10 @@ pub mod template;
 
 pub use agent::{
     AgentRegistry, AgentRequest, AgentResponse, AgentRunner, HttpLlmAgent, SubprocessJsonRpcAgent,
+};
+pub use approval::{
+    ApprovalDecisionKind, ApprovalMode, ApprovalPolicyRule, ApprovalRecord, ApprovalStatus,
+    ApprovalStore, AuthorityPolicySpec, SignerDecision, apply_authority_policy,
 };
 pub use artifact::{ArtifactRef, ArtifactSpec, ArtifactStore, sha256_hex};
 pub use cancel::CancelToken;

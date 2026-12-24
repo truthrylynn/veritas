@@ -258,6 +258,30 @@ pub fn format_event_line(e: &EventEnvelope) -> String {
         }
         RunEvent::TaskSkipped { task_id, reason } => format!("[{task_id}] skipped: {reason}"),
         RunEvent::TaskCancelled { task_id, reason } => format!("[{task_id}] cancelled: {reason}"),
+        RunEvent::ApprovalRequested {
+            task_id,
+            policy_id,
+            packet_hash,
+            required_quorum,
+        } => format!(
+            "[{task_id}] waiting approval (policy={} quorum={required_quorum} hash={})",
+            policy_id.as_deref().unwrap_or("default"),
+            &packet_hash[..12.min(packet_hash.len())]
+        ),
+        RunEvent::ApprovalDecided {
+            task_id,
+            actor,
+            decision,
+            quorum_met,
+            ..
+        } => format!("[{task_id}] approval {decision} by {actor} (quorum_met={quorum_met})"),
+        RunEvent::RunSuspended {
+            reason,
+            waiting_tasks,
+        } => format!(
+            "run suspended: {reason} (waiting: {})",
+            waiting_tasks.join(", ")
+        ),
     };
     format!("{:>4} {} {body}", e.seq, e.timestamp.format("%H:%M:%S%.3f"))
 }

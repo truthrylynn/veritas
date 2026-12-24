@@ -81,6 +81,23 @@ pub enum RunEvent {
         task_id: TaskId,
         reason: String,
     },
+    ApprovalRequested {
+        task_id: TaskId,
+        policy_id: Option<String>,
+        packet_hash: String,
+        required_quorum: u32,
+    },
+    ApprovalDecided {
+        task_id: TaskId,
+        actor: String,
+        decision: String,
+        comment: Option<String>,
+        quorum_met: bool,
+    },
+    RunSuspended {
+        reason: String,
+        waiting_tasks: Vec<TaskId>,
+    },
 }
 
 /// Durable event destination (flushed before live delivery).

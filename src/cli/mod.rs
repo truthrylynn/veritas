@@ -11,6 +11,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use tokio::sync::mpsc;
 
 use crate::agent::AgentRegistry;
+use crate::approval::{
+    ApprovalDecisionKind, ApprovalStore, AuthorityPolicySpec, apply_authority_policy,
+};
 use crate::artifact::ArtifactStore;
 use crate::cancel::CancelToken;
 use crate::dag::{resolve_agent_name, validate_and_plan};
@@ -60,6 +63,8 @@ pub enum Command {
         workflow: PathBuf,
         #[arg(long)]
         org: Option<PathBuf>,
+        #[arg(long)]
+        policy: Option<PathBuf>,
         #[arg(long = "var", value_parser = parse_kv)]
         vars: Vec<(String, String)>,
     },
@@ -68,6 +73,8 @@ pub enum Command {
         workflow: PathBuf,
         #[arg(long)]
         org: Option<PathBuf>,
+        #[arg(long)]
+        policy: Option<PathBuf>,
         #[arg(short, long)]
         concurrency: Option<usize>,
         #[arg(long)]
@@ -116,6 +123,37 @@ pub enum Command {
         /// Run id, unique prefix, or `latest`
         run_id: String,
     },
+    /// Approve a waiting approval gate in a suspended run
+    Approve {
+        /// Run id, unique prefix, or `latest`
+        run_id: String,
+        /// Approval gate task id
+        task_id: String,
+        /// Approver identity (e.g. ceo@veritas.local)
+        #[arg(long)]
+        by: String,
+        /// Optional approval comment
+        #[arg(long)]
+        comment: Option<String>,
+    },
+    /// Reject a waiting approval gate in a suspended run
+    Reject {
+        /// Run id, unique prefix, or `latest`
+        run_id: String,
+        /// Approval gate task id
+        task_id: String,
+        /// Rejecting actor identity
+        #[arg(long)]
+        by: String,
+        /// Optional rejection reason
+        #[arg(long)]
+        comment: Option<String>,
+    },
+    /// List approval gate records for a run
+    Approvals {
+        /// Run id, unique prefix, or `latest`
+        run_id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -128,6 +166,7 @@ pub enum OrgCommand {
 pub enum StatusArg {
     Pending,
     Running,
+    WaitingApproval,
     Succeeded,
     Failed,
     Cancelled,
@@ -138,6 +177,7 @@ impl From<StatusArg> for RunStatus {
         match s {
             StatusArg::Pending => RunStatus::Pending,
             StatusArg::Running => RunStatus::Running,
+            StatusArg::WaitingApproval => RunStatus::WaitingApproval,
             StatusArg::Succeeded => RunStatus::Succeeded,
             StatusArg::Failed => RunStatus::Failed,
             StatusArg::Cancelled => RunStatus::Cancelled,
@@ -152,14 +192,21 @@ fn parse_kv(s: &str) -> Result<(String, String), String> {
     }
 }
 
-fn load_workflow(path: &Path, org: Option<&Path>) -> Result<Workflow, VeritasError> {
-    let wf = Workflow::from_path(path)?;
+fn load_workflow(
+    path: &Path,
+    org: Option<&Path>,
+    policy: Option<&Path>,
+) -> Result<Workflow, VeritasError> {
+    let mut wf = Workflow::from_path(path)?;
     if let Some(org_path) = org {
         let company = CompanySpec::from_path(org_path)?;
-        Ok(compile_workflow_with_org(&wf, &company)?)
-    } else {
-        Ok(wf)
+        wf = compile_workflow_with_org(&wf, &company)?;
     }
+    if let Some(policy_path) = policy {
+        let authority = AuthorityPolicySpec::from_path(policy_path)?;
+        wf = apply_authority_policy(&wf, &authority)?;
+    }
+    Ok(wf)
 }
 
 fn print_json(v: &serde_json::Value) {
@@ -169,6 +216,7 @@ fn print_json(v: &serde_json::Value) {
 fn exit_code_for(status: RunStatus) -> u8 {
     match status {
         RunStatus::Succeeded => 0,
+        RunStatus::WaitingApproval => 4,
         RunStatus::Cancelled => 130,
         _ => 1,
     }
@@ -196,13 +244,15 @@ pub async fn execute(cli: Cli) -> Result<u8, VeritasError> {
         Command::Validate {
             workflow,
             org,
+            policy,
             vars,
         } => {
             let vars: BTreeMap<String, String> = vars.into_iter().collect();
-            let result = load_workflow(&workflow, org.as_deref()).and_then(|wf| {
-                let plan = validate_and_plan(&wf, &vars)?;
-                Ok((wf, plan))
-            });
+            let result =
+                load_workflow(&workflow, org.as_deref(), policy.as_deref()).and_then(|wf| {
+                    let plan = validate_and_plan(&wf, &vars)?;
+                    Ok((wf, plan))
+                });
             match result {
                 Ok((wf, plan)) => {
                     if cli.json {
@@ -229,13 +279,14 @@ pub async fn execute(cli: Cli) -> Result<u8, VeritasError> {
         Command::Run {
             workflow: path,
             org,
+            policy,
             concurrency,
             dry_run,
             fail_fast,
             vars,
             run_id,
         } => {
-            let wf = load_workflow(&path, org.as_deref())?;
+            let wf = load_workflow(&path, org.as_deref(), policy.as_deref())?;
             let vars: BTreeMap<String, String> = vars.into_iter().collect();
             let plan = validate_and_plan(&wf, &vars)?;
             let eff_concurrency = concurrency.unwrap_or(wf.defaults.concurrency);
@@ -449,6 +500,90 @@ pub async fn execute(cli: Cli) -> Result<u8, VeritasError> {
                         a.size_bytes,
                         &a.sha256[..12],
                         a.blob_path.display()
+                    );
+                }
+            }
+            Ok(0)
+        }
+        Command::Approve {
+            run_id,
+            task_id,
+            by,
+            comment,
+        } => {
+            let orchestrator =
+                Orchestrator::new(Arc::new(AgentRegistry::with_defaults()), Arc::new(store));
+            let rec = orchestrator.decide_approval(
+                &run_id,
+                &task_id,
+                &by,
+                ApprovalDecisionKind::Approved,
+                comment,
+            )?;
+            if cli.json {
+                print_json(&serde_json::to_value(&rec).expect("serializable"));
+            } else {
+                println!(
+                    "Gate '{}' on run '{}' -> {} ({}/{} approvals)",
+                    rec.gate_id,
+                    rec.run_id,
+                    rec.status.as_str(),
+                    rec.decisions
+                        .iter()
+                        .filter(|d| d.decision == ApprovalDecisionKind::Approved)
+                        .count(),
+                    rec.required_quorum
+                );
+            }
+            Ok(0)
+        }
+        Command::Reject {
+            run_id,
+            task_id,
+            by,
+            comment,
+        } => {
+            let orchestrator =
+                Orchestrator::new(Arc::new(AgentRegistry::with_defaults()), Arc::new(store));
+            let rec = orchestrator.decide_approval(
+                &run_id,
+                &task_id,
+                &by,
+                ApprovalDecisionKind::Rejected,
+                comment,
+            )?;
+            if cli.json {
+                print_json(&serde_json::to_value(&rec).expect("serializable"));
+            } else {
+                println!(
+                    "Gate '{}' on run '{}' -> rejected by {}",
+                    rec.gate_id, rec.run_id, by
+                );
+            }
+            Ok(0)
+        }
+        Command::Approvals { run_id } => {
+            let resolved = store.resolve_run_id(&run_id)?;
+            let records = ApprovalStore::new(store.root_dir()).load_all(&resolved)?;
+            if cli.json {
+                print_json(&serde_json::json!({
+                    "run_id": resolved,
+                    "approvals": records,
+                }));
+            } else if records.is_empty() {
+                println!("No approval gates found for run '{resolved}'.");
+            } else {
+                for (gate_id, rec) in &records {
+                    println!(
+                        "{gate_id}\tstatus={}\tquorum={}/{}\thash={}\tsummary={}",
+                        rec.status.as_str(),
+                        rec.decisions
+                            .iter()
+                            .filter(|d| d.decision == ApprovalDecisionKind::Approved)
+                            .count(),
+                        rec.required_quorum,
+                        &rec.packet_hash[..12.min(rec.packet_hash.len())],
+                        rec.summary
                     );
                 }
             }
